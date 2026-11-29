@@ -1,15 +1,32 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
 from copy import copy
 from dataclasses import dataclass, field
 from itertools import groupby
+from typing import Any, Literal, TypedDict, overload
 
 import torch
+from typing_extensions import Unpack
 
 _IMAGE_INPUT_FIELDS = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
 
 
+class _ReplayOptions(TypedDict, total=False):
+    query_chunk_size: int
+    gdn_segment_size: int
+    gdn_read_mode: Literal["expanded", "factorized"]
+    gdn_cache_reused: bool
+    gdn_read_backend: Literal["torch", "triton"]
+    attention_checkpointing: bool
+    attention_backend: Literal["auto", "torch", "torch_optimized", "fa4"]
+    cache_plans: bool
+
+
 def _validate_replay_options(
-    query_chunk_size: int, gdn_segment_size: int, gdn_read_mode: str, gdn_read_backend: str
+    query_chunk_size: int,
+    gdn_segment_size: int,
+    gdn_read_mode: str,
+    gdn_read_backend: str,
+    attention_backend: str = "auto",
 ) -> None:
     if query_chunk_size <= 0:
         raise ValueError("query_chunk_size must be positive")
@@ -19,6 +36,8 @@ def _validate_replay_options(
         raise ValueError("gdn_read_mode must be expanded or factorized")
     if gdn_read_backend not in {"torch", "triton"}:
         raise ValueError("gdn_read_backend must be torch or triton")
+    if attention_backend not in {"auto", "torch", "torch_optimized", "fa4"}:
+        raise ValueError("attention_backend must be 'auto', 'torch', 'torch_optimized' or 'fa4'")
 
 
 @dataclass(frozen=True)
@@ -33,12 +52,12 @@ class Token:
 
 @dataclass(frozen=True)
 class TensorData:
-    data: tuple
+    data: tuple[bool | int | float | complex, ...]
     shape: tuple[int, ...]
     dtype: str
 
     @classmethod
-    def capture(cls, tensor):
+    def capture(cls, tensor: torch.Tensor | None) -> "TensorData | None":
         if tensor is None:
             return None
         return cls(
@@ -47,7 +66,7 @@ class TensorData:
             str(tensor.dtype).removeprefix("torch."),
         )
 
-    def to_tensor(self):
+    def to_tensor(self) -> torch.Tensor:
         dtype = getattr(torch, self.dtype, None)
         if not isinstance(dtype, torch.dtype):
             raise ValueError(f"Unknown tensor dtype: {self.dtype}")
@@ -93,12 +112,13 @@ class Trace:
 
     # Runtime preparation is deliberately excluded from dataclass fields, so
     # asdict(trace) remains a portable record without tensors or cached plans.
-    query_chunk_size = 128
+    query_chunk_size = 1024
     gdn_segment_size = 8
     gdn_read_mode = "expanded"
     gdn_cache_reused = True
     gdn_read_backend = "torch"
     attention_checkpointing = True
+    attention_backend = "auto"
     cache_plans = True
     _option_names = (
         "query_chunk_size",
@@ -107,6 +127,7 @@ class Trace:
         "gdn_cache_reused",
         "gdn_read_backend",
         "attention_checkpointing",
+        "attention_backend",
         "cache_plans",
     )
 
@@ -126,10 +147,10 @@ class Trace:
         self._gdn, self._attention = {}, {}
 
     @torch.inference_mode(False)
-    def to(self, device: torch.device | str = "cpu", **options) -> "Trace":
+    def to(self, device: torch.device | str = "cpu", **options: Unpack[_ReplayOptions]) -> "Trace":
         """Prepare trace metadata on a device, optionally changing replay settings.
 
-        Supported settings are query_chunk_size, attention_checkpointing,
+        Supported settings are query_chunk_size, attention_checkpointing, attention_backend,
         cache_plans, and the gdn_* settings documented in the training README.
         Recording data stays on the CPU and retains its serializable format.
         Returns self when the device and settings already match; otherwise returns
@@ -166,7 +187,11 @@ class Trace:
         if getattr(self, "_replay_snapshot", False):
             return self
         _validate_replay_options(
-            self.query_chunk_size, self.gdn_segment_size, self.gdn_read_mode, self.gdn_read_backend
+            self.query_chunk_size,
+            self.gdn_segment_size,
+            self.gdn_read_mode,
+            self.gdn_read_backend,
+            self.attention_backend,
         )
         history = (tuple(self.batches), tuple(self.updates))
         if history == self._prepared_history:
@@ -277,7 +302,24 @@ class Trace:
         self._num_tokens = len(tokens)
         return self
 
-    def compute_source_spans(self, version, start, end, with_rope=False):
+    @overload
+    def compute_source_spans(
+        self, version: int, start: int, end: int, with_rope: Literal[False] = False
+    ) -> Iterator[tuple[int, int, int]]: ...
+
+    @overload
+    def compute_source_spans(
+        self, version: int, start: int, end: int, with_rope: Literal[True]
+    ) -> Iterator[tuple[int, int, int, int]]: ...
+
+    @overload
+    def compute_source_spans(
+        self, version: int, start: int, end: int, with_rope: bool
+    ) -> Iterator[tuple[int, int, int] | tuple[int, int, int, int]]: ...
+
+    def compute_source_spans(
+        self, version: int, start: int, end: int, with_rope: bool = False
+    ) -> Iterator[tuple[int, int, int] | tuple[int, int, int, int]]:
         self._prepare()
         stack = [(version, start, end, 0, 0)]
         while stack:
@@ -306,17 +348,17 @@ class Trace:
                         )
                     )
 
-    def append(self, batch):
+    def append(self, batch: ForwardBatch) -> None:
         """Append a recorded batch; keeps the token count without expanding requests."""
         self.batches.append(batch)
         self._num_tokens += sum(len(request.input_ids) for request in batch.requests)
 
     @property
-    def num_tokens(self):
+    def num_tokens(self) -> int:
         return self._num_tokens
 
     @property
-    def tokens(self):
+    def tokens(self) -> list[Token]:
         records = []
         for batch in self.batches:
             written = {request.write_to for request in batch.requests}
@@ -340,7 +382,7 @@ class Trace:
         return records
 
     @property
-    def multimodal(self):
+    def multimodal(self) -> bool:
         return any(
             request.pixel_values is not None
             or request.image_grid_thw is not None
@@ -353,7 +395,7 @@ class Trace:
         )
 
     @classmethod
-    def from_dict(cls, data):
+    def from_dict(cls, data: Mapping[str, Any]) -> "Trace":
         version = data.get("format_version")
         if type(version) is not int or version != 2:
             raise ValueError(f"Unsupported trace format_version: {version}")
