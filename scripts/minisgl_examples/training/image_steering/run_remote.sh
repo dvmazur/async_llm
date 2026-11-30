@@ -6,4 +6,4 @@ export PATH="$PWD/.venv/bin:/usr/local/cuda/bin:$PATH"
 export CUDA_HOME=/usr/local/cuda
 export PYTHONUNBUFFERED=1
 export MPLBACKEND=Agg
-exec .venv/bin/python -m minisgl_examples.training.image_steering.experiment "$@"
+exec .venv/bin/python -m minisgl_examples.training.image_steering.rollout "$@"
