@@ -1,10 +1,38 @@
 """Lossless per-connection image references, with bounded deterministic LRU state."""
 from collections import OrderedDict
 import hashlib
+import zlib
 FIELDS={'camera','map_image','accumulated_map_image','image'}
 
+REQUEST_LIMIT = 5_000_000
+COMPRESSION = 'zlib-v1'
+FRAME_PREFIX = b'RBZ1 '
+
+
+def compress_request(data):
+    compressed = zlib.compress(data, level=1)
+    header = FRAME_PREFIX + str(len(compressed)).encode('ascii') + b'\n'
+    return header + compressed if len(compressed) + len(header) < len(data)*.9 else data
+
+
+def compressed_length(header):
+    size = header[len(FRAME_PREFIX):-1]
+    if not (1 <= len(size) <= 7 and size.isdigit() and 0 < int(size) <= REQUEST_LIMIT):
+        raise ValueError('Invalid compressed model request size')
+    return int(size)
+
+
+def decompress_request(data):
+    decoder = zlib.decompressobj()
+    decoded = decoder.decompress(data, REQUEST_LIMIT + 1)
+    if len(decoded) > REQUEST_LIMIT or not decoder.eof or decoder.unused_data:
+        raise ValueError('Invalid compressed model request')
+    return decoded
+
 class WireImages:
-    def __init__(self,capacity=8):self.images=OrderedDict();self.capacity=capacity
+    def __init__(self,capacity=8):
+        self.images=OrderedDict();self.capacity=capacity
+        self.compression = False
     def remember(self,key,value):
         self.images.pop(key,None);self.images[key]=value
         while len(self.images)>self.capacity:self.images.popitem(last=False)

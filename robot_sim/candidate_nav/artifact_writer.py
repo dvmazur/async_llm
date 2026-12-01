@@ -1,13 +1,15 @@
 """Bounded ordered archival; immutable copies keep sensor/control work independent."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from collections import deque
 import copy
 import json
+import multiprocessing
 import threading
 
 class ArtifactWriter:
-    def __init__(self, capacity=8):
-        self.worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='rover-archive')
+    def __init__(self, capacity=8, *, use_process=False):
+        self.worker = (ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+                       if use_process else ThreadPoolExecutor(max_workers=1,thread_name_prefix='rover-archive'))
         self.pending=deque();self.capacity=capacity;self.lock=threading.Lock()
     def submit(self, function, *args, **kwargs):
         with self.lock:

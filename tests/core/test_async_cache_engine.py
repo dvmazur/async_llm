@@ -161,6 +161,29 @@ class TestQueueMechanics:
         assert fut.result() is None
         assert block.token_ids == [1]
 
+    def test_hopper_prefill_scope_does_not_leak_between_batches(self, stub_engine, monkeypatch):
+        from minisgl.kernel.fp8 import wide_prefill_tile
+
+        engine, session = stub_engine
+        observed = []
+        original = session.prefill_batch
+
+        def checked_prefill(jobs):
+            observed.append((len(jobs), wide_prefill_tile.get()))
+            return original(jobs)
+
+        monkeypatch.setattr(session, "prefill_batch", checked_prefill)
+        for wide in (True, True, False):
+            engine.submit_prefill(
+                torch.tensor([1, 2], dtype=torch.int32), write_to=engine.create_block(),
+                fp8_wide_prefill=wide,
+            )
+
+        assert engine.tick() == "prefill"
+        assert not wide_prefill_tile.get()
+        assert engine.tick() == "prefill"
+        assert observed == [(2, True), (1, False)]
+
     def test_prefill_runs_before_decode(self, stub_engine):
         engine, session = stub_engine
         block = _prefilled_block(engine, [1, 2])

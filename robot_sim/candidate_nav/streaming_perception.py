@@ -5,6 +5,7 @@ import time
 from .action_plan import ACTION_LABELS, validate_response
 from .committed_plan import first_action_labels
 from .model_transport import request_model
+from . import timing
 
 
 class StreamingPerception:
@@ -83,15 +84,32 @@ class StreamingPerception:
             for key in ('reasoner','spatial_rationale','rationale_consistency','rationale_pending'):
                 current[key]=reply.get(key)
 
+    def display_plan(self, reply, *, prefetched=False):
+        self.latest_decision = {key: reply.get(key) for key in
+            ('snapshot_id','rationale_pending','goal_id', 'action', 'actions', 'observer', 'reasoner', 'latency_s',
+             'completion_probabilities', 'observer_reused','selected_plan','spatial_rationale',
+             'reasoner_role','rationale_enabled','rationale_consistency','mission_context')}
+        if prefetched:
+            self.latest_decision['prepared_during_motion'] = True
+
     async def infer_plan(self, observation):
         # An already running image batch may finish; subsequent batches wait.
         self.plan_request_pending = True
+        waiting_at = time.monotonic()
         try:
             async with self.model_rpc_lock:
+                lock_s = time.monotonic()-waiting_at
                 reply = await request_model(observation, 18766, socket_path=self.args.model_socket, on_update=self.receive_plan_comment)
         finally:
             self.plan_request_pending = False
+        timing.rover_event(self, 'plan_model_rpc', snapshot_id=observation['snapshot_id'],
+                           protocol=observation['protocol'], model_lock_s=lock_s,
+                           speculative=bool((observation.get('pipeline') or {}).get('speculative')),
+                           transport=reply.get('transport_timing'), server=reply.get('server_timing'))
         validate_response(reply, observation)
+        experiment = observation.get('strategy5_experiment')
+        if experiment and reply.get('strategy5_experiment') != experiment:
+            raise ValueError('Qwen service has not loaded the experimental strategy 5 policy')
         if not first_action_labels([ACTION_LABELS[reply['action']]], observation):
             raise ValueError('Model returned a blocked first action for the measured pose')
         if observation.get('collision_protection') != 'disabled' and any(
@@ -106,7 +124,8 @@ class StreamingPerception:
             raise ValueError('Native Qwen metadata is required')
         self.decisions += 1
         self.latencies.append(reply['latency_s'])
-        self.log('decisions', {**reply, 'sim_time': self.now(), 'speculative': False})
+        self.log('decisions', {**reply, 'sim_time': self.now(),
+                               'speculative': bool(observation.get('pipeline', {}).get('speculative'))})
         return reply
 
     async def model_planner(self):
@@ -120,24 +139,25 @@ class StreamingPerception:
             self.need_plan.clear()
             self.state = 'qwen_thinking'
             try:
+                self.plan_preparing = getattr(self, 'motion_frame_stride', 1) > 1
                 started=time.monotonic()
                 observation, _, created = await asyncio.to_thread(self.snapshot)
                 snapshot_s=time.monotonic()-started
                 workers = getattr(self, 'mission_workers', None)
                 if workers:
+                    mission_started = time.monotonic()
                     self.mission_pending = workers.decorate(observation)
+                    timing.rover_event(self, 'mission_prepare', snapshot_id=observation['snapshot_id'],
+                                       duration_s=time.monotonic()-mission_started, speculative=False)
                     self.log('events', dict(event='mission_context', snapshot_id=observation['snapshot_id'],
                                             **observation['mission_context']))
                 rpc_started=time.monotonic()
                 reply = await self.infer_plan(observation)
                 self.log('events',dict(event='control_plan_timing',snapshot_id=observation['snapshot_id'],snapshot_s=snapshot_s,rpc_s=time.monotonic()-rpc_started,total_s=time.monotonic()-started,transport=reply.get('transport_timing')))
                 errors = 0
-                self.latest_decision = {key: reply.get(key) for key in
-                    ('snapshot_id','rationale_pending','goal_id', 'action', 'actions', 'observer', 'reasoner', 'latency_s',
-                     'completion_probabilities', 'observer_reused','selected_plan','spatial_rationale',
-                     'reasoner_role','rationale_enabled','rationale_consistency','mission_context')}
+                self.display_plan(reply)
                 if self.args.validate_only:
-                    self.log('events', dict(event='inference_verified', strategy=4,
+                    self.log('events', dict(event='inference_verified', strategy=self.args.strategy,
                                            action=reply['action'], motor_publisher=self.stop_pub.output is not None))
                     self.finish('inference_verified')
                     return
@@ -161,3 +181,5 @@ class StreamingPerception:
                 else:
                     await asyncio.sleep(1)
                     self.need_plan.set()
+            finally:
+                self.plan_preparing = False

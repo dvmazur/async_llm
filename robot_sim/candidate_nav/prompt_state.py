@@ -198,19 +198,33 @@ def history_text(state, level):
                       ensure_ascii=False, separators=(',', ':'))
 
 
-def budgeted_inputs(build, state, live, input_limit, context_window):
+def budgeted_inputs(build, state, live, input_limit, context_window, *,
+                    compact_first=False, pressure_fallbacks=None):
     """Admit the actual multimodal input, using reversible history compaction.
 
     The 512-token soft margin starts compaction before the hard input ceiling.
-    No text/token truncation, image omission or context-window increase occurs.
+    An optional strategy-specific fallback can summarize old history after the
+    reversible encodings have failed. Admission always checks actual tokens.
     """
     from .context_budget import ContextBudgetExceeded
-    inputs = build(state_text(state, live))
+    text = state_text(state, live)
+    chosen = 0
+    if live and compact_first:
+        packed = history_text(state, 2)
+        if len(packed) + 128 < len(text):
+            text, chosen = packed, 2
+    inputs = build(text)
     initial = int(inputs['input_ids'].numel())
-    best, best_count, chosen = inputs, initial, 0
+    best, best_count = inputs, initial
     attempts = [initial]
+    if chosen and initial > input_limit:
+        candidate = build(state_text(state, live))
+        count = int(candidate['input_ids'].numel())
+        attempts.append(count)
+        if count < best_count:
+            best, best_count, chosen = candidate, count, 0
     if live and initial > input_limit - 512:
-        for level in (1, 2):
+        for level in range(chosen + 1, 3):
             candidate = build(history_text(state, level))
             count = int(candidate['input_ids'].numel())
             attempts.append(count)
@@ -223,6 +237,9 @@ def budgeted_inputs(build, state, live, input_limit, context_window):
         count=int(candidate['input_ids'].numel());attempts.append(count)
         if count<best_count:best,best_count,chosen=candidate,count,3
     memory_reduced=False
+    pressure_stage = None
+    history_removed = 0
+    pressure_state = state
     evidence_included=len((state.get('long_term_memory') or {}).get('evidence',[]))
     if live and best_count>input_limit and state.get('long_term_memory'):
         import copy
@@ -237,15 +254,31 @@ def budgeted_inputs(build, state, live, input_limit, context_window):
             if count<best_count:
                 best,best_count,chosen=candidate,count,2
                 memory_reduced=True;evidence_included=len(memory.get('evidence',[]))
+                if pressure_fallbacks:
+                    pressure_state = copy.deepcopy(reduced)
             if best_count<=input_limit or not memory.get('evidence'):break
             memory['evidence'].pop()
+    if live and best_count > input_limit and pressure_fallbacks:
+        for reduced, stage, removed in pressure_fallbacks(pressure_state):
+            plain, packed = state_text(reduced, True), history_text(reduced, 2)
+            packed_is_smaller = len(packed) + 128 < len(plain)
+            candidate = build(packed if packed_is_smaller else plain)
+            count = int(candidate['input_ids'].numel())
+            attempts.append(count)
+            if count < best_count:
+                best, best_count = candidate, count
+                chosen = 2 if packed_is_smaller else 0
+                pressure_stage, history_removed = stage, removed
+            if best_count <= input_limit:
+                break
     if best_count > input_limit:
         error = ContextBudgetExceeded(best_count, input_limit, context_window)
         error.compaction_attempts = attempts
         raise error
     return best, dict(input_limit=input_limit, original_input_tokens=initial,
                       input_tokens=best_count, history_encoding_level=chosen,
-                      compaction_attempts=attempts, history_records_removed=0,
+                      compaction_attempts=attempts, history_records_removed=history_removed,
+                      **({'history_budget_fallback': pressure_stage} if pressure_stage else {}),
                       images_removed=0,
                       memory_reduced_for_context=memory_reduced,
                       memory_evidence_included=evidence_included)

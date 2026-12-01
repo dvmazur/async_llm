@@ -1,5 +1,6 @@
 """Live camera, ICP odometry and fresh lidar mapping for waypoint navigation."""
 from . import artifact_writer as archive
+from . import timing
 
 import asyncio
 from collections import deque
@@ -14,11 +15,11 @@ from std_msgs.msg import String
 from .agent import Agent, grid_message, msg_time, yaw
 from .geometry import Grid
 from .live import LiveAgent
-from .render import render_map
 from .task_policy import MODE
 from .body_model import body_description
 from .map_memory import accumulated_view
 from .memory_scope import MemoryScope
+from .snapshot_media import accumulated_image, record_images
 from robot_sim.mapping.core import LocalGrid, filter_scan
 
 
@@ -92,6 +93,17 @@ class MappedAgent(LiveAgent):
                 return None
         return pose
 
+    def integrate_local_grids(self, origin, endpoints, hits, stamp, now, update_fresh):
+        self.local_grid.recenter(origin)
+        self.local_grid.update(origin, endpoints, hits, stamp)
+        values = self.local_grid.occupancy(now)
+        fresh_values = None
+        if update_fresh:
+            self.fresh_grid.recenter(origin)
+            self.fresh_grid.update(origin, endpoints, hits, stamp)
+            fresh_values = self.fresh_grid.occupancy(now)
+        return values, fresh_values
+
     async def dynamic_mapper(self):
         last_scan = -math.inf
         next_record = -math.inf
@@ -117,26 +129,28 @@ class MappedAgent(LiveAgent):
                 angles = angle[valid] + yaw(tf.transform.rotation)
                 origin = np.array([tf.transform.translation.x, tf.transform.translation.y])
                 endpoints = origin + np.column_stack((distances * np.cos(angles), distances * np.sin(angles)))
-                self.local_grid.recenter(origin)
-                self.local_grid.update(origin, endpoints, hits, stamp)
-                values = self.local_grid.occupancy(now)
+                try:
+                    map_tf = (self.buffer.lookup_transform("map", "odom", Time()).transform
+                              if self.args.fresh_map else None)
+                except Exception:
+                    map_tf = None
+                # Ray integration and disk compression must not hold the motor/ROS loop.
+                values, fresh_values = await asyncio.to_thread(
+                    self.integrate_local_grids, origin, endpoints, hits, stamp, now, map_tf is not None,
+                )
                 self.grid_versions += 1
                 self.dynamic = Grid(values, self.local_grid.resolution, tuple(self.local_grid.origin),
                                     "odom", self.grid_versions, stamp)
-                if self.args.fresh_map:
-                    try:
-                        map_tf = self.buffer.lookup_transform("map", "odom", Time()).transform
-                    except Exception:
-                        break
-                    self.fresh_grid.recenter(origin)
-                    self.fresh_grid.update(origin, endpoints, hits, stamp)
+                if self.args.fresh_map and map_tf is None:
+                    break
+                if fresh_values is not None:
                     mx, my = self.fresh_grid.origin
                     heading = yaw(map_tf.rotation)
                     c, s = math.cos(heading), math.sin(heading)
                     map_origin = (map_tf.translation.x + c * mx - s * my,
                                   map_tf.translation.y + s * mx + c * my)
                     self.version += 1
-                    self.map = Grid(self.fresh_grid.occupancy(now), self.fresh_grid.resolution,
+                    self.map = Grid(fresh_values, self.fresh_grid.resolution,
                                     map_origin, "map", self.version, stamp, heading)
                     self.fresh_grid_active = True
                 # Local lidar/TF can be ready before the first SLAM /map callback.
@@ -145,8 +159,8 @@ class MappedAgent(LiveAgent):
                 global_grid = self.original_slam
                 if now >= next_record and self.map is not None and global_grid is not None:
                     next_record = now + 1.0
-                    np.savez_compressed(
-                        self.grid_dir / f"{self.grid_versions:04d}.npz",
+                    destination = self.grid_dir / f"{self.grid_versions:04d}.npz"
+                    values_to_save = dict(
                         stamp=stamp, slam=global_grid.values, slam_origin=global_grid.origin,
                         slam_resolution=global_grid.resolution, slam_version=global_grid.version,
                         planning=self.map.values, planning_origin=self.map.origin,
@@ -154,6 +168,10 @@ class MappedAgent(LiveAgent):
                         dynamic=values, dynamic_origin=self.dynamic.origin,
                         dynamic_resolution=self.dynamic.resolution,
                     )
+                    if getattr(self, 'isolated_artifacts', False):
+                        await asyncio.to_thread(archive.grid, self, destination, **values_to_save)
+                    else:
+                        await asyncio.to_thread(np.savez_compressed, destination, **values_to_save)
                 break
             if self.dynamic is not None and now - self.dynamic.stamp > 1.0:
                 self.dynamic = None
@@ -181,8 +199,18 @@ class MappedAgent(LiveAgent):
         }
         folder = 'generations' if generation else 'observations'
         snapshot_dir = self.output / folder / f"{observation['snapshot_id']:04d}"
-        image, global_meta = accumulated_view(self.original_slam, observation['pose'],
-                                              list(self.path), self._snapshot_grid, self.now())
+        global_grid = self.original_slam
+        image = encoded = None
+        worker = getattr(self, 'snapshot_worker', None)
+        if worker is not None and not self.include_accumulated_snapshot(observation):
+            global_meta = {'available': False, 'reason': 'deferred_until_route_context_needed'}
+        elif worker is not None:
+            encoded, global_meta = timing.worker_result(worker, 'snapshot.accumulated_image_worker',
+                accumulated_image, global_grid, observation['pose'], list(self.path),
+                self._snapshot_grid, self.now(), snapshot_dir)
+        else:
+            image, global_meta = accumulated_view(global_grid, observation['pose'], list(self.path),
+                                                  self._snapshot_grid, self.now())
         local_grid = self._snapshot_grid
         from .render import projection
         observation['maps_context'] = {
@@ -195,13 +223,16 @@ class MappedAgent(LiveAgent):
             from .agent import image64
             observation['accumulated_map_image'] = image64(image)
             archive.image(self,image,snapshot_dir / 'accumulated_map.png')
+        if encoded is not None:
+            observation['accumulated_map_image'] = encoded
+        if image is not None or encoded is not None:
             archive.grid(self,snapshot_dir / 'accumulated_grid.npz',
-                               occupancy=self.original_slam.values, origin=self.original_slam.origin,
-                               resolution=self.original_slam.resolution, yaw=self.original_slam.yaw,
-                               stamp=self.original_slam.stamp, version=self.original_slam.version)
-        saved = {k: v for k, v in observation.items() if k not in {'camera', 'map_image', 'accumulated_map_image'}}
-        archive.text(self,self.output / folder / f"{observation['snapshot_id']:04d}" / 'observation.json',
-            json.dumps(saved, indent=2, ensure_ascii=False))
+                               occupancy=global_grid.values, origin=global_grid.origin,
+                               resolution=global_grid.resolution, yaw=global_grid.yaw,
+                               stamp=global_grid.stamp, version=global_grid.version)
+        if worker is None:
+            saved = {k: v for k, v in observation.items() if k not in {'camera', 'map_image', 'accumulated_map_image'}}
+            archive.text(self,snapshot_dir / 'observation.json', json.dumps(saved, indent=2, ensure_ascii=False))
         return observation, candidates, created
 
     def navigation_status(self):
@@ -237,12 +268,6 @@ class MappedAgent(LiveAgent):
         self.publish_telemetry()
 
     async def recorder(self):
-        def save_images(camera_image, grid, pose, candidates, trail, active, camera_name, map_name):
-            camera_image.save(self.output / camera_name, quality=85)
-            image, projection = render_map(grid, pose, candidates, trail, active)
-            image.save(self.output / map_name)
-            return projection
-
         index = 0
         while not self.finished.is_set():
             self.publish_telemetry()
@@ -260,9 +285,12 @@ class MappedAgent(LiveAgent):
                           'pose': list(pose), 'state': self.state, 'path_m': self.path_m,
                           'decisions': self.decisions, 'action': self.action_label,
                           'active_goal': active.public() if active else None}
-                record['projection'] = await asyncio.to_thread(
-                    save_images, self.camera[0], grid, pose, candidates, list(self.path), active,
-                    camera, map_file)
+                args = (self.camera[0], grid, pose, candidates, list(self.path), active,
+                        self.output / camera, self.output / map_file)
+                if getattr(self, 'isolated_artifacts', False):
+                    record['projection'] = await asyncio.wrap_future(self.artifact_writer.worker.submit(record_images, *args))
+                else:
+                    record['projection'] = await asyncio.to_thread(record_images, *args)
                 self.log('frames', record)
                 index += 1
             await asyncio.sleep(0.45)

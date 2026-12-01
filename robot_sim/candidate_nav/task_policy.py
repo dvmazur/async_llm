@@ -164,8 +164,9 @@ def is_task_mode(observation):
 def source_hash():
     """Invalidate a warm service when inference, its protocol or prompts change."""
     root = Path(__file__).resolve().parent
-    return hashlib.sha256(b''.join((root / name).read_bytes()
-                                  for name in ('llm.py', 'task_policy.py', 'action_plan.py', 'mission_context.py', 'mission_policy.py', 'system_prefix.py', 'prompt_state.py', 'trajectory_policy.py', 'motion_vision_policy.py', 'motion_vision.py', 'temporal_vision.py', 'target_vision.py', 'target_vision_policy.py', 'body_model.py', 'map_memory.py', 'hardware_profile.py', 'parallel_planning.py', 'streaming_perception.py', 'prepared_perception.py', 'inference_cache.py', 'inference_tuning.py', 'inference_decisions.py', 'action_tokens.py', 'context_budget.py', 'model_catalog.py', 'long_term_memory.py', 'memory_scope.py', 'sensor_grounding.py', 'committed_plan.py', 'local_odometry.py', 'model_transport.py', 'artifact_writer.py', 'wire_images.py')) +
+    return hashlib.sha256((root / 'strategy5_history.py').read_bytes() + (root / 'timing.py').read_bytes() +
+                          b''.join((root / name).read_bytes()
+                                  for name in ('llm.py', 'inference_admission.py', 'task_policy.py', 'action_plan.py', 'mission_context.py', 'mission_policy.py', 'system_prefix.py', 'prompt_state.py', 'trajectory_policy.py', 'strategy5_experiments.py', 'target_geometry.py', 'motion_vision_policy.py', 'motion_vision.py', 'temporal_vision.py', 'target_vision.py', 'target_vision_policy.py', 'body_model.py', 'map_memory.py', 'hardware_profile.py', 'parallel_planning.py', 'streaming_perception.py', 'prepared_perception.py', 'inference_cache.py', 'inference_tuning.py', 'inference_decisions.py', 'action_tokens.py', 'context_budget.py', 'model_catalog.py', 'long_term_memory.py', 'memory_scope.py', 'sensor_grounding.py', 'committed_plan.py', 'local_odometry.py', 'model_transport.py', 'artifact_writer.py', 'wire_images.py')) +
                           b''.join((root.parents[1] / name).read_bytes() for name in (
                               'python/minisgl/kernel/fp8.py',
                               'python/minisgl/llm/async_llm.py',

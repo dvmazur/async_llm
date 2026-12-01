@@ -19,11 +19,12 @@ from .live_waypoint import NavRelay
 
 class DirectLiveAgent(MappedAgent):
     action_spec = ACTION_SPEC
+    relay_class = NavRelay
 
     def __init__(self, args):
         super().__init__(args)
         self.stop_pub.close()
-        self.stop_pub = NavRelay(self)
+        self.stop_pub = self.relay_class(self)
         policy_file = self.output / 'policy_inputs.json'
         policy = json.loads(policy_file.read_text())
         policy.update(strategy=3, control_mode='direct', candidate_mode='none',
@@ -39,9 +40,10 @@ class DirectLiveAgent(MappedAgent):
     def snapshot(self, generation=False):
         observation, _, created = super().snapshot(generation)
         observation.update(physical=True, completion_mode='task_completion', action_spec=self.action_spec)
-        saved = {k: v for k, v in observation.items() if k not in {'camera', 'map_image', 'accumulated_map_image'}}
-        archive.text(self,self.output / 'observations' / f"{observation['snapshot_id']:04d}" / 'observation.json',
-            json.dumps(saved, indent=2, ensure_ascii=False))
+        if getattr(self, 'snapshot_worker', None) is None:
+            saved = {k: v for k, v in observation.items() if k not in {'camera', 'map_image', 'accumulated_map_image'}}
+            archive.text(self,self.output / 'observations' / f"{observation['snapshot_id']:04d}" / 'observation.json',
+                json.dumps(saved, indent=2, ensure_ascii=False))
         return observation, [], created
 
     async def model_planner(self):
@@ -99,6 +101,9 @@ class DirectLiveAgent(MappedAgent):
             return {'action': action, 'outcome': 'stale_sensors'}
         spec = self.action_spec[action]
         start = time.monotonic()
+        deadline = start + spec['max_sim_s']
+        clearance_retry_used = False
+        first_command = None
         self.executed += 1
         self.stop_pub.blocked = None
         self.stop_pub.last_decision = None
@@ -109,13 +114,20 @@ class DirectLiveAgent(MappedAgent):
         self.state = 'action_' + action
         outcome = 'duration_complete'
         try:
-            while not self.finished.is_set() and time.monotonic() - start < spec['max_sim_s']:
+            if hasattr(self, 'begin_motion_step'):
+                self.begin_motion_step(pose)
+            while not self.finished.is_set() and time.monotonic() < deadline:
+                if self.stop_pub.blocked is not None:
+                    outcome = self.stop_pub.blocked
+                    break
                 if hasattr(self, 'collect_motion_frame'):
                     self.collect_motion_frame()
                 current = read_pose()
                 if current is None or not self.fresh():
                     outcome = 'stale_sensors'
                     break
+                if target_pose is not None and hasattr(self, 'sample_trajectory_endpoint'):
+                    self.sample_trajectory_endpoint(action, current, target_pose)
                 if 'max_distance_m' in spec and target_pose is not None:
                     along = (target_pose[0]-current[0])*math.cos(target_pose[2]) + (target_pose[1]-current[1])*math.sin(target_pose[2])
                     if along * (1 if spec['linear_m_s'] > 0 else -1) <= 0.008:
@@ -129,6 +141,14 @@ class DirectLiveAgent(MappedAgent):
                     signed = turned if left else -turned
                     remaining = math.atan2(math.sin(target_pose[2]-current[2]), math.cos(target_pose[2]-current[2])) if target_pose is not None else None
                     reached_target = remaining is not None and (remaining if left else -remaining) <= 0.025
+                    if remaining is not None and hasattr(self, 'turn_velocity'):
+                        # Coasting transmits zero once; a trim is still gated on fresh sensors.
+                        angular = self.turn_velocity(current, remaining)
+                        if angular == 0.0:
+                            self.stop_pub.stop()
+                            await asyncio.sleep(0.04)
+                            continue
+                        reached_target = angular is None
                     if reached_target or (target_pose is None and signed >= spec['angle_rad'] - 0.025):
                         break
                 command = Twist()
@@ -139,10 +159,19 @@ class DirectLiveAgent(MappedAgent):
                     # absolute target slowly rather than braking at full speed.
                     direction = 1 if left else -1
                     speed = min(abs(command.angular.z), max(0.06, 1.2 * direction * remaining))
-                    command.angular.z = direction * speed
+                    command.angular.z = angular if hasattr(self, 'turn_velocity') else direction * speed
                 self.stop_pub.last_command = time.monotonic()
                 self.stop_pub.publish(command)
+                if first_command is None and getattr(self.stop_pub, 'moving', False):
+                    first_command = time.monotonic()
                 if self.stop_pub.last_decision not in {None, 'allowed'}:
+                    if (self.stop_pub.last_decision == 'trajectory_collision' and not clearance_retry_used
+                            and hasattr(self, 'wait_for_step_clearance')):
+                        clearance_retry_used = True
+                        paused = time.monotonic()
+                        if await self.wait_for_step_clearance(command.linear.x, command.angular.z):
+                            deadline += time.monotonic() - paused
+                            continue
                     outcome = self.stop_pub.last_decision
                     break
                 await asyncio.sleep(0.04)
@@ -155,8 +184,9 @@ class DirectLiveAgent(MappedAgent):
             outcome = 'execution_error'
             raise
         finally:
-            handoff = (getattr(self,'continuous_handoff',False) and outcome=='duration_complete'
-                       and not self.finished.is_set())
+            handoff = (outcome=='duration_complete' and not self.finished.is_set()
+                       and (getattr(self,'continuous_handoff',False)
+                            or (hasattr(self, 'keep_motion_at_step_end') and self.keep_motion_at_step_end())))
             if not handoff:
                 self.stop_pub.armed = False
                 self.stop_pub.stop()
@@ -167,6 +197,8 @@ class DirectLiveAgent(MappedAgent):
         end = read_pose()
         record = {'action': action, 'outcome': outcome, 'duration_s': time.monotonic()-start,
                   'start_pose': list(pose), 'end_pose': list(end) if end is not None else None}
+        if first_command is not None:
+            record['first_motor_command_mono_s'] = first_command
         if outcome == 'trajectory_collision':
             check = getattr(self.stop_pub, 'collision_check', None)
             if check is not None:

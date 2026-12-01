@@ -46,6 +46,26 @@ elif 'cat robot_sim/candidate_nav/live_link.py' in cmd:
             result=subprocess.run(['bash',str(SCRIPT),*args],env=env,text=True,errors="replace",capture_output=True,timeout=15)
             calls=[json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
             return result,calls
+    def test_strategy_five_routing_and_safety_flags(self):
+        command = ['start', '--rover', '107', '--strategy', '5', '--task', 'Go forward.', '--dry-run']
+        result, calls = self.invoke([*command, '--server', 'h100', '--trajectory-steps', '4', '--resume-trajectory'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = next(row[-1] for row in calls if '--instruction' in row[-1])
+        self.assertIn('--strategy 5', run)
+        self.assertIn('--trajectory-steps 4', run)
+        self.assertIn('--validate-only', run)
+        self.assertIn('--resume-trajectory', run)
+        for flags in (['--server', 'legacy'], ['--server', 'h100', '--disable-collision-protection'],
+                      ['--server', 'h100', '--sub-strategy', '1']):
+            with self.subTest(flags=flags):
+                result, calls = self.invoke([*command, *flags])
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(calls)
+        result, calls = self.invoke(['start', '--server', 'h100', '--strategy', '4', '--task', 'Stop',
+                                     '--resume-trajectory', '--dry-run'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(calls)
+
     def test_start_propagates_postfix_rover_through_deploy_view_and_run(self):
         result,calls=self.invoke(['start','--rover','107','--strategy','3','--task','Find a box.','--dry-run'])
         self.assertEqual(result.returncode,0,result.stderr)
@@ -59,6 +79,16 @@ elif 'cat robot_sim/candidate_nav/live_link.py' in cmd:
         self.assertIn('--rover-id 107',run)
         self.assertIn('--validate-only',run)
         self.assertNotIn('--enable-motion',run)
+
+    def test_no_view_stops_existing_viewer_and_skips_its_start(self):
+        result, calls = self.invoke(['start', '--rover', '107', '--strategy', '3', '--task', 'Stop',
+                                     '--dry-run', '--no-view'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Live view disabled', result.stdout)
+        self.assertNotIn('Live map:', result.stdout)
+        self.assertTrue(any('/tmp/rover-live-view.pid' in row[-1] for row in calls))
+        self.assertFalse(any('rover_live_view_entry.sh' in row[-1] for row in calls))
+        self.assertTrue(any('--validate-only' in row[-1] for row in calls))
     def test_prefix_selector_and_task_literal_are_preserved(self):
         result,calls=self.invoke(['--rover','107','start','--strategy','1','--task','--rover','--dry-run'])
         self.assertEqual(result.returncode,0,result.stderr)
@@ -79,6 +109,24 @@ elif 'cat robot_sim/candidate_nav/live_link.py' in cmd:
         result,calls=self.invoke(['start','--rover','108','--task','Stop','--dry-run'])
         self.assertNotEqual(result.returncode,0)
         self.assertEqual(calls,[])
+
+    def test_strategy_five_passes_minimum_to_agent(self):
+        result, calls = self.invoke(['start', '--server', 'h100', '--strategy', '5',
+                                     '--strategy5-experiment', '4', '--trajectory-steps', '7',
+                                     '--min-trajectory-steps', '3', '--task', 'Find a box.', '--dry-run', '--no-view'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = next(row[-1] for row in calls if '--instruction' in row[-1])
+        self.assertIn('--min-trajectory-steps 3', run)
+        self.assertIn('--trajectory-steps 7', run)
+        self.assertIn('--strategy5-experiment 4', run)
+
+    def test_invalid_minimum_stops_before_any_ssh(self):
+        for strategy, minimum in (('4', '3'), ('5', '0'), ('5', '6'), ('5', '02')):
+            with self.subTest(strategy=strategy, minimum=minimum):
+                result, calls = self.invoke(['run', '--server', 'h100', '--strategy', strategy,
+                                             '--min-trajectory-steps', minimum, '--instruction', 'Find a box.'])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
 
     def test_strategy_four_propagates_horizon_through_start_and_run(self):
         result,calls=self.invoke(['start','--rover','107','--strategy','4','--trajectory-steps','7',

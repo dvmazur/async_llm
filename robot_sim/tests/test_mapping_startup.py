@@ -12,11 +12,12 @@ SOURCE=Path(__file__).resolve().parents[1]/'candidate_nav/live_mapping.py'
 def mapper_method():
  tree=ast.parse(SOURCE.read_text())
  cls=next(x for x in tree.body if isinstance(x,ast.ClassDef) and x.name=='MappedAgent')
- method=next(x for x in cls.body if isinstance(x,ast.AsyncFunctionDef) and x.name=='dynamic_mapper')
+ methods=[x for x in cls.body if isinstance(x,(ast.AsyncFunctionDef,ast.FunctionDef))
+          and x.name in ('dynamic_mapper','integrate_local_grids')]
  namespace=dict(math=math,np=np,Grid=Grid,filter_scan=filter_scan,
                 msg_time=lambda s:s.header.stamp.sec+s.header.stamp.nanosec/1e9,
                 yaw=lambda q:0.,Time=type('StampTime',(),{'from_msg':staticmethod(lambda s:s)}))
- exec(compile(ast.Module(body=[method],type_ignores=[]),str(SOURCE),'exec'),namespace)
+ exec(compile(ast.Module(body=methods,type_ignores=[]),str(SOURCE),'exec'),namespace)
  return namespace,namespace['dynamic_mapper']
 
 def scan(stamp):
@@ -42,7 +43,8 @@ class MappingStartupTests(unittest.IsolatedAsyncioTestCase):
      now[0]=100.7;agent.raw_scans.append(scan(100.4))
     else:finished.set()
     await asyncio.sleep(0)
-   namespace['asyncio']=SimpleNamespace(sleep=tick)
+   agent.integrate_local_grids=lambda *args:namespace['integrate_local_grids'](agent,*args)
+   namespace['asyncio']=SimpleNamespace(sleep=tick,to_thread=asyncio.to_thread)
    await method(agent)
    files=list(agent.grid_dir.glob('*.npz'))
    if arrival=='never':self.assertEqual(files,[])

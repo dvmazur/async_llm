@@ -528,34 +528,55 @@ def main():
     parser.add_argument('--expected-model',default=None)
     parser.add_argument('--model-socket', type=Path, required=True)
     parser.add_argument('--wall-limit', type=float, default=180)
-    parser.add_argument('--strategy', type=int, choices=[1, 2, 3, 4], default=1)
+    parser.add_argument('--strategy', type=int, choices=[1, 2, 3, 4, 5], default=1)
     from .action_plan import trajectory_steps
     parser.add_argument('--trajectory-steps', type=trajectory_steps,
-                        help='Strategy 4: maximum actions per request (1..32, default 5; stop ends early)')
+                        help='Strategies 4 and 5: maximum actions per request (1..32, default 5; stop ends early)')
     parser.add_argument('--rover-id', type=int, choices=[80, 107], default=80)
     parser.add_argument('--imu', action='store_true', help='Require verified /hardware/imu')
     parser.add_argument('--link-socket', type=Path)
     parser.add_argument('--link-token')
     parser.add_argument('--disable-collision-protection', action='store_true')
+    parser.add_argument('--resume-trajectory', action='store_true',
+                        help='Strategy 5: rebase moderate turn errors and retry briefly after measured clearance returns')
     parser.add_argument('--no-long-term-memory', action='store_true',help='Strategy 4: disable persistent memory for A/B experiments')
     parser.add_argument('--sub-strategy', type=int, choices=[1, 2], default=None)
     parser.add_argument('--no-plan-rationale', action='store_true',
                         help='Strategy 4: skip the post-plan explanation and its review')
+    parser.add_argument('--min-trajectory-steps', type=trajectory_steps,
+                        help='Strategy 5: minimum movement primitives in a feasible plan')
+    parser.add_argument('--strategy5-experiment', type=int, choices=range(1, 5), default=0,
+                        help='1 geometry, 2 subgoals, 3 inference, 4 all; omit for baseline')
+    parser.add_argument('--profile-timing', action='store_true',
+                        help='Record detailed timing spans for strategy 5')
     parser.add_argument('--enable-motion', action='store_true')
     parser.add_argument('--validate-only', action='store_true')
     args = parser.parse_args()
-    if args.no_long_term_memory and args.strategy != 4:
-        parser.error('--no-long-term-memory requires strategy 4')
+    if args.no_long_term_memory and args.strategy not in (4, 5):
+        parser.error('--no-long-term-memory requires strategy 4 or 5')
     if args.sub_strategy is not None and args.strategy != 4:
         parser.error('--sub-strategy requires strategy 4')
-    if args.no_plan_rationale and args.strategy != 4:
-        parser.error('--no-plan-rationale requires strategy 4')
+    if args.no_plan_rationale and args.strategy not in (4, 5):
+        parser.error('--no-plan-rationale requires strategy 4 or 5')
     if args.disable_collision_protection and args.strategy != 4:
         parser.error('--disable-collision-protection requires strategy 4')
-    if args.trajectory_steps is not None and args.strategy != 4:
-        parser.error('--trajectory-steps requires --strategy 4')
-    if args.strategy == 4 and args.trajectory_steps is None:
-        args.trajectory_steps = 5
+    if args.resume_trajectory and args.strategy != 5:
+        parser.error('--resume-trajectory requires strategy 5')
+    if args.strategy5_experiment and args.strategy != 5:
+        parser.error('--strategy5-experiment requires strategy 5')
+    if args.profile_timing and args.strategy != 5:
+        parser.error('--profile-timing requires strategy 5')
+    if args.trajectory_steps is not None and args.strategy not in (4, 5):
+        parser.error('--trajectory-steps requires --strategy 4 or 5')
+    if args.strategy in (4, 5):
+        args.trajectory_steps = args.trajectory_steps or 5
+    if args.min_trajectory_steps is not None:
+        if args.strategy != 5:
+            parser.error('--min-trajectory-steps requires strategy 5')
+        if args.min_trajectory_steps > args.trajectory_steps:
+            parser.error('--min-trajectory-steps cannot exceed --trajectory-steps')
+    if args.strategy == 5:
+        args.sub_strategy = 2
     if args.enable_motion and not (args.link_socket and args.link_token):
         parser.error('Motion requires a supervised control link')
     if args.validate_only and args.enable_motion:
@@ -575,15 +596,18 @@ def main():
     args.task = args.output / 'task.json'
     args.task.write_text(json.dumps({'instruction': args.instruction}, ensure_ascii=False))
     args.physical, args.no_imu, args.wall_clock = True, not args.imu, True
-    args.candidate_mode = {1: 'geometric', 2: 'qwen', 3: 'none', 4: 'none'}[args.strategy]
-    args.control_mode = 'direct' if args.strategy in {3, 4} else 'waypoint'
+    args.candidate_mode = {1: 'geometric', 2: 'qwen'}.get(args.strategy, 'none')
+    args.control_mode = 'direct' if args.strategy in {3, 4, 5} else 'waypoint'
     args.test_backend, args.fresh_map = False, True
     args.front_clearance, args.sim_limit = None, args.wall_limit
     ros_args = ['--ros-args', '-r', '__node:=rover_live_qwen', '-r', '/odom:=/icp/odom']
     if args.imu:
         ros_args += ['-r', '/imu/data:=/hardware/imu']
     rclpy.init(args=ros_args, signal_handler_options=SignalHandlerOptions.NO)
-    if args.strategy == 4:
+    if args.strategy == 5:
+        from .live_strategy5 import ContinuousLiveAgent
+        agent = ContinuousLiveAgent(args)
+    elif args.strategy == 4:
         from .live_action_plan import ActionPlanLiveAgent
         agent = ActionPlanLiveAgent(args)
     elif args.strategy == 3:

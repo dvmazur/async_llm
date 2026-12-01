@@ -19,6 +19,7 @@ from .action_plan import ACTION_PLAN_SPEC, PROTOCOL, trajectory_steps
 from .action_plan_executor import ActionPlanExecutor
 from .streaming_perception import StreamingPerception
 from .prepared_perception import prepared_pose_matches, state_usable
+from . import timing
 from . import target_vision
 from .temporal_vision import task_key
 from .live_direct import DirectLiveAgent
@@ -31,6 +32,7 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
 
     def __init__(self, args):
         self.trajectory_steps = trajectory_steps(args.trajectory_steps)
+        self.min_trajectory_steps = getattr(args, 'min_trajectory_steps', None)
         self.local_odometry=LocalOdometry()
         self.active_control_epoch=None
         super().__init__(args)
@@ -38,11 +40,11 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
         self.mission_workers = MissionWorkers(self) if args.sub_strategy == 2 else None
         self.mission_pending = None
         self.plan_rationale_enabled = not (args.no_plan_rationale or self.mission_workers)
-        self.artifact_writer=archive.ArtifactWriter()
+        self.artifact_writer=archive.ArtifactWriter(use_process=getattr(self, 'isolated_artifacts', False))
         self.adaptive_settle=True
         self.escape_heading = None
         self.last_policy_camera = None
-        self.motion_frames = MotionFrames()
+        self.motion_frames = MotionFrames(capacity=getattr(self, 'motion_frame_capacity', 128))
         self.vision_wakeup = asyncio.Event()
         self.vision_idle = asyncio.Event()
         self.vision_idle.set()
@@ -62,7 +64,7 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
             model_coroutines.extend(['mission_memory', 'mission_subgoal'])
         if self.plan_rationale_enabled:
             model_coroutines.append('plan_rationale')
-        policy.update(strategy=4, control_mode='action_trajectory', selector='qwen_strategy_4',
+        policy.update(strategy=args.strategy, control_mode='action_trajectory', selector='qwen_strategy_4',
                       trajectory_steps=self.trajectory_steps,
                       inference_motion='streaming perception during committed trajectory; measured-boundary action selection',
                       turn_degrees=22.5,
@@ -74,23 +76,30 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
                       sub_strategy=args.sub_strategy or 1,
                       plan_rationale_enabled=self.plan_rationale_enabled,
                       model_coroutines=model_coroutines)
+        if self.min_trajectory_steps is not None:
+            policy['min_trajectory_steps'] = self.min_trajectory_steps
         file.write_text(json.dumps(policy, indent=2))
 
     def select_snapshot_camera(self, current, pose):
         self.prepared_for_snapshot = None
+        self.prepared_camera_png = None
         completed = getattr(self, 'motion_last_result', None)
         if self.executing_sequence or completed is None:
             return current
-        frame, image, reply, digest = completed
+        frame, image, reply, encoded = completed
         state = reply.get('visual_state', {})
         if (frame['frame_id'] != self.motion_frames.serial
+                or (getattr(self, 'motion_frame_stride', 1) > 1 and
+                    (current[1] - frame['stamp'] > 1.0 or 'scene_directions' not in state))
                 or state.get('task_key') != task_key(self.task['instruction'])
                 or not state_usable(state, split=target_vision.is_split_state(state))
                 or not prepared_pose_matches(frame, pose, self.now())):
             return current
         self.prepared_for_snapshot = dict(task_key=state['task_key'],
-            camera_stamp=frame['stamp'], camera_sha256=digest,
+            camera_stamp=frame['stamp'], camera_sha256=encoded['image_sha256'],
             visual_state=state, evidence=reply['evidence'])
+        if getattr(self, 'motion_frame_stride', 1) > 1:
+            self.prepared_camera_png = encoded['image']
         # Reuse only the exact analysed endpoint image while the rover is at rest.
         return image, frame['stamp'], frame['pose']
 
@@ -132,10 +141,13 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
         if commitment and (not scope.get('tracking_valid')
                 or commitment.get('anchor_epoch')!=scope.get('anchor_epoch')):
             if self.escape_heading is commitment:self.escape_heading=None
-        return dict(physical=True,rover_id=getattr(self.args,'rover_id',80),
-                    episode_id=self.output.name,memory_context=scope)
+        packet = dict(physical=True,rover_id=getattr(self.args,'rover_id',80),
+                      episode_id=self.output.name,memory_context=scope)
+        if getattr(self.args, 'profile_timing', False):
+            packet['profile_timing'] = True
+        return packet
 
-    def snapshot(self, generation=False):
+    def snapshot(self, generation=False, *, forecast=False):
         observation, _, created = super().snapshot(generation)
         self.memory_scope.observe_map_transform(observation.get('map_from_odom'))
         observation.update(self.memory_packet_fields(), visual_tracking=target_vision.MODE)
@@ -148,10 +160,14 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
             observation['response_mode'] = 'plan_stream_v1'
         observation.update(protocol=PROTOCOL, trajectory_steps=self.trajectory_steps,
                            previous_plan_outcome=model_outcome(self.last_plan_outcome),
-                           maneuver_memory=maneuver_memory(self.plan_history, observation['pose']),
-                           heading_options=heading_options(self._snapshot_grid, observation['pose'], self.action_spec))
+                           maneuver_memory=maneuver_memory(self.plan_history, observation['pose']))
+        if not forecast:
+            with timing.span('snapshot.heading_options'):
+                observation['heading_options'] = heading_options(self._snapshot_grid, observation['pose'], self.action_spec)
+        if getattr(self, 'min_trajectory_steps', None) is not None:
+            observation['min_trajectory_steps'] = self.min_trajectory_steps
         observation['collision_protection'] = 'disabled' if getattr(self.args,'disable_collision_protection',False) else 'enabled'
-        if observation['collision_protection'] == 'enabled':
+        if not forecast and observation['collision_protection'] == 'enabled':
             scan, origin = self.scan, self.scan_origin
             observation['first_motion_checks'] = {
                 action: check_strategy4_translation(scan, origin, spec['linear_m_s'], 0, action).public()
@@ -172,10 +188,13 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
         except Exception:
             observation['camera_pose'] = list(observation['pose'])
             observation['camera_pose_paired'] = False
-        if self.last_policy_camera is not None:
-            observation['previous_camera'] = self.last_policy_camera
-        self.last_policy_camera = dict(image=observation['camera'], stamp=observation['camera_stamp'],
-                                       pose=list(observation['camera_pose']), snapshot_id=observation['snapshot_id'])
+        # Split target/scene tracking already carries visual state and the
+        # optional reference crop. Qwen never reads previous_camera in this mode.
+        if not target_vision.tracking_enabled(observation):
+            if self.last_policy_camera is not None:
+                observation['previous_camera'] = self.last_policy_camera
+            self.last_policy_camera = dict(image=observation['camera'], stamp=observation['camera_stamp'],
+                                           pose=list(observation['camera_pose']), snapshot_id=observation['snapshot_id'])
         observation['temporal_visual_state'] = getattr(self,'motion_visual_state',{})
         observation['target_reference'] = getattr(self, 'target_reference', None)
         observation["motion_visual_memory"] = list(self.visual_memory)
@@ -183,6 +202,8 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
         if self.prepared_for_snapshot is not None:
             observation['prepared_perception'] = self.prepared_for_snapshot
             observation['camera_evidence_age_s'] = round(self.now()-observation['camera_stamp'],3)
+        if hasattr(self, 'add_experiment_observation'):
+            self.add_experiment_observation(observation, forecast)
         saved = {k: v for k, v in observation.items() if k not in {'camera', 'map_image', 'accumulated_map_image'}}
         if saved.get('target_reference') is not None:
             saved['target_reference'] = {k: v for k, v in saved['target_reference'].items() if k != 'image'}
@@ -192,7 +213,9 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
             json.dumps(saved, indent=2, ensure_ascii=False))
         return observation, [], created
 
-    def collect_motion_frame(self, force=False):
+    def collect_motion_frame(self, force=False, *, sampled_step=False):
+        if getattr(self, 'motion_frame_stride', 1) > 1 and not sampled_step:
+            return
         if self.camera is None or not self.executing_sequence:
             return
         if (self.trajectory_progress or {}).get('actions') == ['stop']:
@@ -214,17 +237,26 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
         if meta is None:
             return
         meta['memory_scope'] = self.memory_scope.export()
-        meta['execution'] = dict(action=self.action_label,
-            progress=dict(self.trajectory_progress or {}),
+        progress = dict(self.trajectory_progress or {})
+        action = progress['actions'][progress['step']-1] if sampled_step else self.action_label
+        meta['execution'] = dict(action=action,
+            progress=progress,
             measured_totals=dict(self.execution_totals),
             sensors=self.sensor_observation({}))
         self.log('events', dict(event='motion_frame', **meta, dropped=self.motion_frames.dropped-before))
         self.vision_idle.clear()
         self.vision_wakeup.set()
+        return meta
 
     async def request_motion_observation(self, packet):
+        queued = time.monotonic()
         async with self.model_rpc_lock:
-            return await request_model(packet,18766,timeout=120,socket_path=self.args.model_socket)
+            lock_s = time.monotonic() - queued
+            response = await request_model(packet,18766,timeout=120,socket_path=self.args.model_socket)
+        timing.rover_event(self, 'motion_model_rpc', snapshot_id=packet['snapshot_id'],
+                           protocol=packet['protocol'], model_lock_s=lock_s,
+                           transport=response.get('transport_timing'), server=response.get('server_timing'))
+        return response
 
     async def queue_decision(self, reply, observation, created):
         visual = reply.get('target_visual_state') or {}
@@ -259,11 +291,11 @@ class ActionPlanLiveAgent(StreamingPerception, MotionObserver, ActionPlanExecuto
             # Save any unprocessed frames after motors/control tasks have stopped.
             pending = self.motion_frames.take(128)
             if pending:
-                await asyncio.to_thread(self.prepare_motion_frames, pending)
+                await self.encode_motion_batch(pending)
             await asyncio.to_thread(self.artifact_writer.close)
         file = self.output / 'agent_summary.json'
         summary = json.loads(file.read_text())
-        summary.update(path_m=self.local_odometry.path_m,odometry_frame='odom',strategy=4, control_mode='action_trajectory',
+        summary.update(path_m=self.local_odometry.path_m,odometry_frame='odom',strategy=self.args.strategy, control_mode='action_trajectory',
                        sub_strategy=self.args.sub_strategy or 1,
                        trajectory_steps=self.trajectory_steps,
                        perception_frames_collected=self.motion_frames.serial,

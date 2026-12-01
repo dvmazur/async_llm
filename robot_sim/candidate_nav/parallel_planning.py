@@ -43,7 +43,11 @@ def continuation_observation(observation, anchor, parent, remaining, spec, grid,
             projected['signed_turn_rad']=projected.get('signed_turn_rad',0)+delta
             projected['absolute_turn_rad']=projected.get('absolute_turn_rad',0)+abs(delta)
     result['pipeline']['projected_execution_totals']=projected
-    result['measured_task_context']=copy.deepcopy(result.get('task_context',{}))
+    # Only these two fields change in the forecast. The rest of task_context
+    # remains measured, including the full history and initial pose.
+    context = result['task_context']
+    result['measured_task_context'] = {key: context[key] for key in ('current_pose', 'execution_totals')
+                                       if key in context}
     result['task_context']['current_pose']=list(anchor)
     result['task_context']['execution_totals']=projected
     result['task_context']['state_kind']='conditional_forecast_after_committed_actions'

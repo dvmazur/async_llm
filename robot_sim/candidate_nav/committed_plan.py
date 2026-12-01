@@ -148,7 +148,7 @@ def recent_stalls(history, reference, snapshot_id):
             continue
         step = steps[-1]
         if step["action"] == "stop" or step["outcome"] not in {
-                "trajectory_collision", "insufficient_progress_or_deviation"}:
+                "trajectory_collision", "insufficient_progress_or_deviation", "no_measured_progress"}:
             continue
         if step.get("clearance", {}).get("reason") in {
                 "missing_scan_or_transform", "insufficient_lidar_coverage"}:

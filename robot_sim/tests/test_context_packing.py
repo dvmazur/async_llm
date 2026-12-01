@@ -86,6 +86,16 @@ class HistoryPackingTests(unittest.TestCase):
    def build(text):sent.append(text);return dict(input_ids=SimpleNamespace(numel=lambda:100))
    _,metrics=budgeted_inputs(build,dict(instruction='go'),live,10240,12288)
    self.assertEqual(len(sent),1);self.assertEqual(metrics['history_encoding_level'],0)
+ def test_prefer_lossless_compaction_before_multimodal_build(self):
+  state=sample(); sent=[]
+  def build(text):
+   sent.append(text)
+   return dict(input_ids=SimpleNamespace(numel=lambda:len(text)+1000))
+  limit=len(history_text(state,2))+1600
+  _,metrics=budgeted_inputs(build,state,True,limit,limit+2048,compact_first=True)
+  self.assertEqual(len(sent),1)
+  self.assertEqual(metrics['history_encoding_level'],2)
+  self.assertEqual(expand(json.loads(sent[0])),model_state(state))
  def test_unfit_instruction_is_never_sliced_or_silently_admitted(self):
   state=sample();sent=[]
   def build(text):sent.append(json.loads(text));return dict(input_ids=SimpleNamespace(numel=lambda:20000))
@@ -116,3 +126,64 @@ class RepeatedRowsTests(unittest.TestCase):
   packed=history_state(state,3)
   self.assertEqual(expand(packed),model_state(state))
   self.assertIn('constant_columns',packed['previous_plan_outcome']['step_results'])
+
+
+def test_strategy5_pressure_keeps_the_last_target_view_and_current_measurements():
+    from robot_sim.candidate_nav.strategy5_history import strategy5_budget_fallbacks
+
+    state = sample()
+    sighting = dict(frame_id='snapshot:16', stamp=42., pose=[1., 2., .5],
+                    bbox_pct=[5, 10, 45, 70], tracking_valid=True,
+                    appearance='iron trash can', anchor_epoch='map1')
+    state['temporal_visual_state'] = {'target': {'status': 'uncertain', 'last_seen': sighting}}
+    state['first_motion_checks'] = {'forward': {'allowed': False}}
+    state['image_roles'] = {'camera': 1, 'local_map': 2, 'historical_target_crop': 3}
+    before = copy.deepcopy(state)
+    emitted = []
+    image_tensor = object()
+
+    def build(text):
+        rendered = json.loads(text)
+        emitted.append(rendered)
+        count = 9000 if rendered.get('older_scene_reports_omitted') else 10500
+        return dict(input_ids=SimpleNamespace(numel=lambda: count), pixel_values=image_tensor)
+
+    inputs, metrics = budgeted_inputs(build, state, True, 10240, 12288, compact_first=True,
+                                      pressure_fallbacks=strategy5_budget_fallbacks)
+    assert metrics['history_budget_fallback'] == 'target_preserving'
+    assert metrics['input_tokens'] == 9000
+    assert metrics['history_records_removed'] > 0
+    assert inputs['pixel_values'] is image_tensor
+    admitted = emitted[-1]
+    for key in ('instruction', 'sensors', 'first_motion_checks', 'image_roles', 'temporal_visual_state'):
+        assert admitted[key] == state[key]
+    assert admitted['task_context']['execution_totals'] == state['task_context']['execution_totals']
+    assert state == before
+
+
+def test_strategy5_severe_pressure_summarizes_measured_steps_and_keeps_last_failure():
+    from robot_sim.candidate_nav.strategy5_history import strategy5_budget_fallbacks
+
+    state = sample()
+    before = copy.deepcopy(state)
+    packed, label, removed = list(strategy5_budget_fallbacks(state))[-1]
+    assert label == 'bounded_history' and removed > 0
+    previous = packed['previous_plan_outcome']
+    assert previous['executed_actions'] == 31
+    assert previous['discarded_actions'] == ['forward']
+    assert previous['step_results'][-1]['outcome'] == 'trajectory_collision'
+    assert previous['step_results_summary']['older_action_outcomes'] == [
+        ['forward', 'duration_complete', 28]]
+    assert previous['step_results_summary']['sum_distance_m'] == 2.8
+    assert state == before
+
+
+def test_strategy5_pressure_fallback_is_lazy_for_inputs_that_fit():
+    def cannot_be_called(_):
+        raise AssertionError('A normal request should not use the recovery path')
+
+    _, metrics = budgeted_inputs(lambda _: dict(input_ids=SimpleNamespace(numel=lambda: 1000)),
+                                dict(instruction='Find a box'), True, 10240, 12288,
+                                compact_first=True, pressure_fallbacks=cannot_be_called)
+    assert metrics['compaction_attempts'] == [1000]
+    assert 'history_budget_fallback' not in metrics

@@ -101,6 +101,7 @@ class PrefillRequest:
     pixel_values: Optional[torch.Tensor] = None
     image_grid_thw: Optional[torch.Tensor] = None
     mm_token_type_ids: Optional[torch.tensor] = None
+    fp8_wide_prefill: bool = False
 
 
 @dataclass
@@ -189,6 +190,7 @@ class AsyncCacheEngine:
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
         mm_token_type_ids: Optional[torch.Tensor] = None,
+        fp8_wide_prefill: bool = False,
     ) -> Any:
         """
         Queue a prefill of *into*; returns a future resolved with the last-token
@@ -206,6 +208,7 @@ class AsyncCacheEngine:
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
                 mm_token_type_ids=mm_token_type_ids,
+                fp8_wide_prefill=fp8_wide_prefill,
             )
         )
         return future
@@ -277,7 +280,8 @@ class AsyncCacheEngine:
             write_id = id(req.write_to)
             ctx_ids = {id(b) for b in req.context}
             if group and (
-                write_id in write_ids  # two prefills appending to one block
+                req.fp8_wide_prefill != group[0].fp8_wide_prefill
+                or write_id in write_ids  # two prefills appending to one block
                 or write_id in context_ids  # an earlier request reads this block
                 or ctx_ids & write_ids  # this request reads a block written here
             ):
@@ -302,7 +306,16 @@ class AsyncCacheEngine:
             for req in reqs
         ]
         try:
-            logits = self.session.prefill_batch(jobs)
+            if reqs[0].fp8_wide_prefill:
+                from minisgl.kernel.fp8 import wide_prefill_tile
+
+                scope = wide_prefill_tile.set(True)
+                try:
+                    logits = self.session.prefill_batch(jobs)
+                finally:
+                    wide_prefill_tile.reset(scope)
+            else:
+                logits = self.session.prefill_batch(jobs)
         except Exception as exc:
             for req in reqs:
                 if not req.future.done():

@@ -85,3 +85,21 @@ class GridEgressTests(unittest.TestCase):
         self.assertEqual(straight['initial_overlap_kind'], 'none')
         self.assertGreaterEqual(straight['full_forward_steps'], 3)
         self.assertEqual(HARD_GAP, 0.0075)
+
+    def test_vectorized_bounds_match_polygon_checks_on_rotated_and_clipped_grids(self):
+        grid = room()
+        grid.values[65:95, 85] = -1
+        grid.values[70, 55:85] = 36
+        grid.yaw = .43
+        for pose in [(-.59, .64, .92), (-.61, .61, .73), (-1.99, -1.99, .1)]:
+            fast = motion(grid, pose)
+            exact = motion(grid, pose)
+            exact.empty_bounds = lambda x, *args: np.zeros(len(x), dtype=bool)
+            for turn in (-math.pi/2, -.32, 0, .22, math.pi/2):
+                contacts = fast.turn(turn)
+                self.assertEqual(contacts, exact.turn(turn))
+                if contacts is not None:
+                    for direction in (-1, 1):
+                        heading = pose[2] + turn
+                        self.assertEqual(fast.distance(heading, contacts, direction),
+                                         exact.distance(heading, contacts, direction))

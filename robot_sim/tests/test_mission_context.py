@@ -7,7 +7,7 @@ from unittest.mock import patch
 from robot_sim.candidate_nav.action_plan import ACTION_PLAN_SPEC
 from robot_sim.candidate_nav.mission_context import (MEMORY, SUBGOAL, anchor, choose_passage, diverse_routes, passage_labels,
                                                      local_routes, measured_event, route_labels,
-                                                     route_to_goal)
+                                                     reacquisition_leg, route_to_goal)
 from robot_sim.candidate_nav.mission_workers import MissionWorkers
 from robot_sim.candidate_nav.mission_policy import evaluate_mission
 
@@ -33,6 +33,23 @@ def executed(i, start, end):
 
 
 class GeometryTests(TestCase):
+    def test_reacquisition_uses_measured_viewpoint_and_expires_across_epochs(self):
+        obs = observation()
+        obs['sim_time'] = 10.
+        obs['passage_candidates'] = local_routes(obs, [])
+        sighting = dict(SCOPE, frame_id='last', stamp=5., pose=[0., 1., 0.], bbox_pct=[40, 30, 60, 80])
+        visual = {'target': {'status': 'not_visible', 'last_seen': sighting}}
+        view, leg = reacquisition_leg(obs, visual)
+        self.assertEqual(view['viewpoint_xy'], [0., 1.])
+        self.assertEqual(leg['turn_actions'], ['left_45', 'left_45'])
+        self.assertEqual(leg['then_forward_steps'], 3)
+        obs['mission_context'] = {'checked_target_view': 'last'}
+        checked, leg = reacquisition_leg(obs, visual)
+        self.assertTrue(checked['checked'])
+        self.assertIsNone(leg)
+        obs['memory_context']['anchor_epoch'] = 'changed'
+        self.assertEqual(reacquisition_leg(obs, visual), (None, None))
+
     def test_measured_retrace_is_scoped_to_localization_epoch(self):
         old = executed(6, [0, 0, 0], [.22, 0, 0])
         current = executed(7, [.22, 0, 0], [.01, 0, 0])
@@ -141,3 +158,25 @@ class WorkerTests(IsolatedAsyncioTestCase):
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+
+
+
+def test_longitudinal_return_uses_only_measured_local_legs():
+    from robot_sim.candidate_nav.mission_context import longitudinal_return
+
+    start, middle, end = [0., 0., 0.], [.36, 0., .01], [.034, .003, -.01]
+    outward = dict(plan_id=4, outcome='completed', control_epoch='odom',
+                   control_start_pose=start, control_end_pose=middle,
+                   step_results=[dict(action='forward', turn_rad=.01)])
+    backward = dict(plan_id=5, outcome='completed', control_epoch='odom',
+                    control_start_pose=middle, control_end_pose=end,
+                    step_results=[dict(action='creep_backward', turn_rad=-.02)])
+    refresh = dict(plan_id=6, outcome='observation_requested', control_epoch='odom',
+                   control_start_pose=end, control_end_pose=end, step_results=[dict(action='stop')])
+    measured = [outward, backward, refresh]
+    control = dict(valid=True, epoch='odom', pose=end)
+    assert longitudinal_return(measured, control, 7)['plan_ids'] == [4, 5]
+    assert longitudinal_return(measured, dict(control, pose=[.50, 0., 0.]), 7) is None
+    assert longitudinal_return(measured, dict(control, pose=[.034, 0., .4]), 7) is None
+    assert longitudinal_return(measured, dict(control, epoch='other'), 7) is None
+    assert longitudinal_return(measured, control, 15) is None

@@ -94,6 +94,18 @@ class StopTests(unittest.IsolatedAsyncioTestCase):
         t=time.monotonic();await a.wait_motion_settled();self.assertLess(time.monotonic()-t,.3)
 
 class WireTests(unittest.TestCase):
+    def test_compressed_frame_is_lossless_and_rejects_trailing_stream(self):
+        from robot_sim.candidate_nav.wire_images import (
+            FRAME_PREFIX, compress_request, compressed_length, decompress_request,
+        )
+        original = b'{"camera":"' + b'abcdefgh' * 20_000 + b'"}\n'
+        header, encoded = compress_request(original).split(b'\n', 1)
+        self.assertTrue(header.startswith(FRAME_PREFIX))
+        self.assertEqual(compressed_length(header + b'\n'), len(encoded))
+        self.assertEqual(decompress_request(encoded), original)
+        with self.assertRaises(ValueError):
+            decompress_request(encoded + b'x')
+
     def test_reference_bytes_eviction_and_legacy_inputs(self):
         from robot_sim.candidate_nav.wire_images import WireImages
         encoder=WireImages(2);decoder=WireImages(2)
@@ -113,6 +125,7 @@ class WireTests(unittest.TestCase):
 class RealDispatcherTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_server_streams_before_late_compute_and_keeps_image_references(self):
         import ast,os
+        from robot_sim.candidate_nav import timing
         from unittest.mock import patch
         source=Path(__file__).parents[1]/'candidate_nav/llm.py'
         node=next(n for n in ast.parse(source.read_text()).body if isinstance(n,ast.AsyncFunctionDef) and n.name=='run')
@@ -140,7 +153,8 @@ class RealDispatcherTests(unittest.IsolatedAsyncioTestCase):
                 s=await asyncio.start_server(*args,**kw);servers.append(s);ready.set();return s
         ns=dict(torch=SimpleNamespace(set_num_threads=lambda x:None),AsyncCandidatePolicy=Model,MemoryCoordinator=Memory,asyncio=Proxy(),json=json,os=os,time=time,__file__=str(source),dist=SimpleNamespace(broadcast_object_list=lambda p,**kw:broadcasts.append(p)))
         exec(compile(ast.Module(body=[node],type_ignores=[]),str(source),'exec'),ns)
-        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'ROBOT_LLM_MEMORY_DIR':d}):
+        audits=[]
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'ROBOT_LLM_MEMORY_DIR':d}),patch.object(timing,'server_audit',audits.append):
             job=asyncio.create_task(ns['run'](SimpleNamespace(port=0,hardware_profile='h100')))
             try:
                 await asyncio.wait_for(ready.wait(),1);port=servers[0].sockets[0].getsockname()[1]
@@ -152,9 +166,28 @@ class RealDispatcherTests(unittest.IsolatedAsyncioTestCase):
                     if comments:break
                     await asyncio.sleep(.01)
                 self.assertEqual(len(comments),1)
-                r=await request_model(dict(o,snapshot_id=2),port)
+                second_comment = asyncio.Event()
+                r=await request_model(dict(o,snapshot_id=2),port,on_update=lambda _: second_comment.set())
                 self.assertTrue(r['transport_timing']['connection_reused'])
                 self.assertEqual(packets[-1]['camera'],'exact pixels');self.assertEqual(len(broadcasts),2)
+                self.assertNotIn('request_bytes',r['transport_timing'])
+                self.assertFalse(audits)
+                await asyncio.wait_for(second_comment.wait(), 1)
+                pixels = 'compressible exact pixels' * 5000
+                reported=await request_model(dict(o,snapshot_id=3,episode_id='timing-fixture',profile_timing=True,
+                                                 map_image=pixels),port)
+                self.assertEqual(reported['transport_timing']['request_compression'], 'zlib-v1')
+                self.assertLess(reported['transport_timing']['request_bytes'], len(pixels))
+                self.assertEqual(packets[-1]['map_image'], pixels)
+                for _ in range(50):
+                    if audits:break
+                    await asyncio.sleep(.01)
+                self.assertEqual(audits[0]['snapshot_id'],3)
+                self.assertEqual(audits[0]['episode_id'],'timing-fixture')
+                self.assertNotIn('profile_timing',packets[-1])
+                self.assertEqual(len(audits[0]['response_bytes']),2)
+                self.assertIn('server.evaluate',{span['phase'] for span in audits[0]['spans']})
+                self.assertIn('server.inflate_request',{span['phase'] for span in audits[0]['spans']})
             finally:
                 release.set();await close_model_connections();job.cancel();await asyncio.gather(job,return_exceptions=True)
 

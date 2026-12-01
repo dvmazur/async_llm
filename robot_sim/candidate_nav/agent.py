@@ -5,6 +5,7 @@ Blocking model I/O and proposal generation do not block ROS callbacks. A slow
 LLM cannot prevent the local controller/watchdog from responding to sensors.
 """
 from . import artifact_writer as archive
+from . import timing
 
 import argparse
 import asyncio
@@ -471,11 +472,14 @@ class Agent(Node):
                         self.path.append(pose[:2])
                         self.last_progress = time.monotonic()
                     self.object_memory()
-            if time.monotonic() - self.started_wall > self.args.wall_limit:
+            elapsed = time.monotonic() - self.started_wall
+            if elapsed > self.args.wall_limit:
                 self.finish("wall_budget")
-            if self.started_sim is None and time.monotonic() - self.started_wall > 120:
+            elif self.started_sim is None and elapsed > 120:
                 self.finish("sensor_startup_timeout")
-            if self.started_sim is not None and self.now() - self.started_sim > self.args.sim_limit:
+            # On hardware the ROS clock can jump when NTP synchronizes after boot.
+            elif (not getattr(self.args, 'physical', False) and self.started_sim is not None
+                  and self.now() - self.started_sim > self.args.sim_limit):
                 self.finish("simulation_budget")
             await asyncio.sleep(0.01)
 
@@ -551,7 +555,9 @@ class Agent(Node):
             > (0.2 if c.kind == "inspect" else 0.55)
         ]
         grid = reach.grid
-        map_image, p = render_map(grid, pose, candidates, path, self.active, objects)
+        media_worker = getattr(self, 'snapshot_worker', None) if not generation else None
+        if media_worker is None:
+            map_image, _ = render_map(grid, pose, candidates, path, self.active, objects)
         generation_facts = None
         if generation:
             candidates = []
@@ -616,8 +622,6 @@ class Agent(Node):
             ],
             "sensors": self.sensor_observation(scan_ranges),
             "recent_outcomes": [list(h) for h in self.generator.history[-12:]],
-            "camera": image64(camera[0]),
-            "map_image": image64(map_image),
         }
         if generation:
             observation["generation_map"] = generation_facts
@@ -650,8 +654,17 @@ class Agent(Node):
         section = "generations" if generation else "observations"
         folder = self.output / section / f"{self.snapshot_serial:04d}"
         folder.mkdir()
-        archive.image(self,camera[0],folder / "camera.png")
-        archive.image(self,map_image,folder / "map.png")
+        if media_worker is None:
+            observation.update(camera=image64(camera[0]), map_image=image64(map_image))
+            archive.image(self,camera[0],folder / "camera.png")
+            archive.image(self,map_image,folder / "map.png")
+        else:
+            from .snapshot_media import snapshot_images
+            observation['camera'], observation['map_image'] = timing.worker_result(
+                media_worker, 'snapshot.local_images_worker', snapshot_images, camera[0],
+                grid, pose, candidates, path, self.active, objects, folder,
+                getattr(self, 'prepared_camera_png', None))
+
         archive.grid(self,
             folder / "grid.npz",
             occupancy=grid.values,
@@ -662,7 +675,8 @@ class Agent(Node):
             version=grid.version,
         )
         public = {k: v for k, v in observation.items() if k not in {"camera", "map_image"}}
-        archive.text(self,folder / "observation.json",json.dumps(public, indent=2, allow_nan=False))
+        if media_worker is None:
+            archive.text(self,folder / "observation.json",json.dumps(public, indent=2, allow_nan=False))
         self.log(section, public)
         return observation, candidates, time.monotonic()
 

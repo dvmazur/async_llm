@@ -22,7 +22,8 @@ from PIL import Image
 
 from . import action_plan, task_policy, target_vision
 from .context_budget import ContextBudgetExceeded
-from .target_vision_policy import inspect_frame, task_visual_scope
+from .inference_admission import check_forecast
+from .target_vision_policy import inspect_frame, inspect_shared_frame, task_allows_minimum, task_visual_scope
 from .target_geometry import estimate, TrajectoryPreference
 from .system_prefix import SystemPrefixCache, prefix_ids, split_inputs
 from .prompt_state import state_text, budgeted_inputs
@@ -30,8 +31,13 @@ from .long_term_memory import MemoryCoordinator
 from .sensor_grounding import sensor_context
 from .committed_plan import admissible, first_action_labels, orientation, make_plan
 from .mission_context import choose_passage, passage_labels, route_labels
-from .trajectory_policy import action_labels, translation_options, immediate_mobility
+from .trajectory_policy import (action_labels, translation_options, immediate_mobility,
+                                fast_clear_approach, clear_approach_budget,
+                                clear_approach_alignment, extend_clear_approach, minimum_step_choices,
+                                approach_recovery_choices)
+from . import timing
 from .prepared_perception import observer_text
+from .strategy5_experiments import GEOMETRY, INFERENCE, SUBGOALS, enabled, explicit_final_gap, matched_target_gap
 from .inference_cache import ExactEncodingCache, decode_image, cache_statistics
 from .inference_decisions import checked_argmax, checked_probabilities
 from .action_tokens import ActionTokenCodec
@@ -156,6 +162,7 @@ class AsyncCandidatePolicy:
             allocator_memory_limit_mib=self.gpu_memory_limit_mib,
         )
         self.args = args
+        self.llm.forward = timing.profile_forward(self.llm.forward)
         self.tokens = self.llm.tokenizer
         self.system_prefix_cache = (None if args.no_system_prefix_cache else SystemPrefixCache(self.llm))
         self.metadata = {
@@ -214,7 +221,9 @@ class AsyncCandidatePolicy:
             self._encoding_cache = cache = ExactEncodingCache()
         return cache.encode(self.tokens, text)
 
-    async def prefill_observation(self, inputs, system, common, live):
+    async def prefill_observation(self, inputs, system, common, live, *,
+                                  fp8_wide_prefill=False, cache_task_prefix=False):
+        check_forecast()
         cache = getattr(self, "system_prefix_cache", None) if live else None
         full_tokens = int(inputs["input_ids"].numel())
         lease = None
@@ -225,6 +234,15 @@ class AsyncCandidatePolicy:
         tail = dict(inputs)
         if cache is not None:
             ids = prefix_ids(self.llm.processor, system)
+            if cache_task_prefix:
+                # The observation starts with one bounded user-text prefix
+                # followed by the first image. Use actual joint tokenization.
+                boundary = self.encode('<|vision_start|>')
+                full = inputs['input_ids'][0].tolist()
+                if len(boundary) == 1 and boundary[0] in full[len(ids):]:
+                    end = full.index(boundary[0], len(ids))
+                    metrics['cached_task_prefix_tokens'] = end - len(ids)
+                    ids = tuple(full[:end])
             prefix, tail = split_inputs(inputs, ids)
             lease = await cache.acquire(ids, prefix)
             view = [lease.block, common]
@@ -234,6 +252,9 @@ class AsyncCandidatePolicy:
                            system_prefix_prefill_s=round(lease.prefill_s, 6))
         started = time.monotonic()
         try:
+            if fp8_wide_prefill:
+                tail["fp8_wide_prefill"] = True
+                metrics["observation_fp8_tile"] = "32x256_at_768_rows"
             await self.llm.forward(**tail, cache_view=view[:-1] or None,
                                    write_to=common, return_logits=False)
         except BaseException:
@@ -241,6 +262,11 @@ class AsyncCandidatePolicy:
                 await cache.release(lease)
             raise
         metrics["observation_prefill_s"] = round(time.monotonic() - started, 6)
+        if timing.current.get() is not None:
+            grid = inputs.get('image_grid_thw')
+            if grid is not None:
+                metrics['image_grid_thw'] = grid.tolist()
+            metrics['observation_text_and_image_tokens'] = full_tokens
         return view, lease, metrics
 
     async def close(self):
@@ -452,15 +478,27 @@ class AsyncCandidatePolicy:
     async def decide(self, observation, on_selection=None):
         started = time.monotonic()
         llm = self.llm
+
+        async def forward(*args, **kwargs):
+            check_forecast()
+            return await llm.forward(*args, **kwargs)
+
         engine_stats = getattr(getattr(llm,'async_engine',None),'statistics',{})
         metrics_before = {**engine_stats,**cache_statistics(self)}
         trajectory = observation.get("protocol") == action_plan.PROTOCOL
         evidence = trajectory and task_policy.is_task_mode(observation) and getattr(self.args, "trajectory_policy", "legacy") == "evidence"
+        continuous = evidence and observation.get('continuous_planning') is True
+        experiment = observation.get('strategy5_experiment', 0) if continuous and observation.get('physical') is True else 0
+        calibrated_camera = observation.get('camera_calibration') if enabled(experiment, GEOMETRY) else None
+        speed_mode = enabled(experiment, INFERENCE)
         rationale_enabled = evidence and observation.get("no_plan_rationale") is not True
         direct = trajectory or observation.get("protocol") == "direct_navigation_v1"
         if observation.get("protocol") not in {"candidate_navigation_v1", "direct_navigation_v1", action_plan.PROTOCOL}:
             raise ValueError("Unsupported protocol")
         horizon = action_plan.trajectory_steps(observation["trajectory_steps"]) if trajectory else 1
+        minimum = action_plan.minimum_trajectory_steps(observation) if trajectory else 0
+        if minimum and (not continuous or observation.get('collision_protection') != 'enabled'):
+            raise ValueError('Minimum trajectory steps require protected physical strategy 5')
         candidates = observation.get("candidates", [])
         if direct and candidates:
             raise ValueError("Direct navigation must not receive waypoint candidates")
@@ -471,8 +509,9 @@ class AsyncCandidatePolicy:
             len(labels) != len(set(labels)) or any(label not in "ABCDEFGH" for label in labels)
         ):
             raise ValueError("Invalid candidate labels")
-        camera = decode_image(observation["camera"])
-        map_image = decode_image(observation["map_image"])
+        with timing.span("observation.decode_current_images"):
+            camera = decode_image(observation["camera"])
+            map_image = decode_image(observation["map_image"])
         split_vision = evidence and target_vision.tracking_enabled(observation)
         visual_state = None
         target_images = []
@@ -483,6 +522,10 @@ class AsyncCandidatePolicy:
         prepared_observer = observer_text(observation, camera) if evidence else None
         previous_camera = observation.get('previous_camera') if evidence and not split_vision and prepared_observer is None else None
         state = {k: v for k, v in observation.items() if k not in {"camera", "map_image", "accumulated_map_image", "previous_camera", "target_reference", "memory_context", "memory_update", "_memory_status", "control_reference", "response_mode", "passage_candidates", "no_plan_rationale", "_transport_v", "transport_timing"}}
+        state.pop('min_trajectory_steps', None)  # The selector publishes it only for compatible instructions.
+        if experiment:
+            for key in ('strategy5_experiment', 'camera_calibration', 'calibration_scan'):
+                state.pop(key, None)
         map_images = []
         if task_policy.is_task_mode(observation):
             state['image_roles'] = dict(camera=1,local_map=2)
@@ -571,7 +614,19 @@ class AsyncCandidatePolicy:
                 state.pop('prepared_perception', None)  # The exact-frame report is in the observer block.
                 if target_images:
                     state['image_roles']['historical_target_crop'] = 4 if map_images else 3
-            if observation.get('pipeline',{}).get('speculative'):system+=task_policy.PIPELINE_FORECAST_RULES
+            if observation.get('pipeline', {}).get('speculative'):
+                if speed_mode:
+                    state['forecast_rules'] = task_policy.PIPELINE_FORECAST_RULES.strip()
+                else:
+                    system += task_policy.PIPELINE_FORECAST_RULES
+            if continuous:
+                system += ('\nExecution streams bounded trajectories. A sequence ending in movement already '
+                           'returns control to planning. Include successive useful moves that fit the '
+                           'checked route before the next task or evidence boundary. Use S only when '
+                           'the task or evidence specifically calls for stopping and observing.')
+                system += ('\nWhen maps_context.accumulated.overlays_in_image is false, that map is '
+                           'unannotated. Locate the rover via rover_pixel and use the measured path in '
+                           'task_context. Use the local map and live lidar for immediate clearance.')
             state = dict(state)
             state["task_context"] = dict(state.get("task_context") or {})
             state["task_context"].pop("previous_analysis", None)
@@ -590,13 +645,19 @@ class AsyncCandidatePolicy:
             state['valid_choices'] = (labels if unprotected else first_action_labels(first, observation))
             state['valid_choices'] = state['valid_choices'] + (['Z'] if completion_eligible else [])
             if observation.get('first_motion_checks'):
-                system += (
-                    '\nfirst_motion_checks is the fresh raw lidar gate for the first translation. '
+                first_gate = ('contains fresh raw lidar checks for the first action' if observation.get('continuous_planning')
+                              else 'is the fresh raw lidar gate for the first translation')
+                raw_lidar_rules = (
+                    f'first_motion_checks {first_gate}. '
                     'A blocked first action or a repeated stalled action is excluded from valid_choices. '
                     'Small turns that repeatedly overshot are temporarily excluded. '
                     'Choose a different bounded manoeuvre or refresh if no movement fits. '
                     'edge_exit denotes a short verified movement out of shallow initial footprint overlap.'
                 )
+                if speed_mode:
+                    state['first_motion_rule'] = raw_lidar_rules
+                else:
+                    system += '\n' + raw_lidar_rules
             state['completion_rule']=task_policy.COMMITTED_COMPLETION_RULE
             state.pop('history_authority',None)
             state.pop('prefixes_without_known_forward_step',None)
@@ -615,20 +676,26 @@ class AsyncCandidatePolicy:
             fixed={key:state.pop(key) for key in ('action_spec','rover_body','action_geometry') if key in state}
             system+='\nFixed robot context (same authority as measured observation; units and action signs are literal):\n'+json.dumps(fixed,ensure_ascii=False,separators=(',',':'))
             state['robot_context_source']='system message: action_spec, rover_body, action_geometry'
+        literal = observation.get('instruction', '')
+        cache_task_prefix = speed_mode and '<|' not in literal and len(self.encode(literal)) <= 256
+        camera_heading = 'IMAGE 1: front camera'
+        if cache_task_prefix:
+            camera_heading = 'Literal task: ' + json.dumps(literal, ensure_ascii=False) + '\n' + camera_heading
+            state.pop('instruction', None)
         merge_observer = (prepared_observer is not None and
                           getattr(self.args,'merge_prepared_observer',False))
         observer_suffix = []
         if merge_observer:
             observer_suffix = (self.encode('<|im_start|>user\nUse the validated analysis of this exact camera frame:<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n')
                                + self.encode(prepared_observer) + self.encode('<|im_end|>\n'))
-        def build_inputs(text):
+        def tokenize_observation(text):
             built = llm.processor.apply_chat_template(
                 [
                     {"role": "system", "content": system},
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": "IMAGE 1: front camera"},
+                            {"type": "text", "text": camera_heading},
                             {"type": "image", "image": camera},
                             {"type": "text", "text": "IMAGE 2: online measured map"},
                             {"type": "image", "image": map_image},
@@ -648,20 +715,52 @@ class AsyncCandidatePolicy:
             built.pop("attention_mask", None)
             return append_exact_tokens(built, observer_suffix) if observer_suffix else built
 
-        try:
-            inputs, context_budget = budgeted_inputs(
-                build_inputs, state, live_task, self.input_token_limit(live_task),
-                getattr(self.args, 'context_window', 8192))
-        except ContextBudgetExceeded:
-            if not target_images:
-                raise
-            # The optional identity crop may yield to current sensor evidence.
-            target_images = []
-            state['image_roles'].pop('historical_target_crop')
-            inputs, context_budget = budgeted_inputs(
-                build_inputs, state, live_task, self.input_token_limit(live_task),
-                getattr(self.args, 'context_window', 8192))
-            context_budget['historical_target_crop_omitted'] = True
+        def build_inputs(text):
+            with timing.span("observation.chat_template_and_image_processor"):
+                return tokenize_observation(text)
+
+        pressure_fallbacks = None
+        if continuous:
+            from .strategy5_history import compact_strategy5_history, strategy5_budget_fallbacks
+
+            pressure_fallbacks = strategy5_budget_fallbacks
+
+        omitted_images = []
+        while True:
+            prompt_state, history_mode = state, None
+            if continuous:
+                with timing.span("observation.selective_history"):
+                    prompt_state, history_mode = compact_strategy5_history(state)
+            try:
+                with timing.span("observation.context_budget"):
+                    inputs, context_budget = budgeted_inputs(
+                        build_inputs, prompt_state, live_task, self.input_token_limit(live_task),
+                        getattr(self.args, 'context_window', 8192), compact_first=continuous,
+                        pressure_fallbacks=pressure_fallbacks)
+                break
+            except ContextBudgetExceeded:
+                # Prefer to keep all images. These historical views yield only
+                # after the measured-history variants still do not fit.
+                if target_images:
+                    target_images = []
+                    role = 'historical_target_crop'
+                elif continuous and map_images and not previous_images:
+                    map_images = []
+                    role = 'accumulated_map'
+                else:
+                    raise
+                state['image_roles'] = {key: value for key, value in state['image_roles'].items() if key != role}
+                omitted_images.append(role)
+        if history_mode is not None:
+            context_budget["strategy5_history"] = history_mode
+        if omitted_images:
+            context_budget.update(images_removed=len(omitted_images), omitted_image_roles=omitted_images)
+            if 'historical_target_crop' in omitted_images:
+                context_budget['historical_target_crop_omitted'] = True
+        wide_prefill = (continuous and getattr(self, "hardware_profile", None) == "h100"
+                        and getattr(self.args, "quantization", None) == "fp8"
+                        and os.environ.get("MINISGL_FP8_BACKEND", "triton") == "triton"
+                        and os.environ.get("MINISGL_FP8_EMULATE", "0") != "1")
         common, vision, reason, choice = [await llm.create_block() for _ in range(4)]
         rationale_block = await llm.create_block() if rationale_enabled else None
         vision_context = [] if merge_observer else [vision]
@@ -691,7 +790,7 @@ class AsyncCandidatePolicy:
             record("stream_started", stream=index)
             try:
                 analysis_view = common_view + (vision_context+[reason,choice] if evidence and index==2 else vision_context if evidence and index==1 else []) + [block]
-                output = await llm.forward(prompt(instruction), cache_view=analysis_view)
+                output = await forward(prompt(instruction), cache_view=analysis_view)
                 budget = max(8,getattr(self.args,"spatial_comment_tokens",64)//2) if evidence and index in (1,2) else analysis_budget
                 for step in range(budget):
                     token = checked_argmax(output.logits, error="Non-finite analysis logits")
@@ -702,26 +801,62 @@ class AsyncCandidatePolicy:
                         events[index].set()
                     if token == self.tokens.eos_token_id:
                         break
-                    output = await llm.forward([token], cache_view=analysis_view)
+                    output = await forward([token], cache_view=analysis_view)
             finally:
                 events[index].set()
                 record("stream_finished", stream=index, tokens=len(traces[index]))
 
         target_geometry = preference = passage = passage_goal = visual_scope = None
+        target_reacquisition = recovery = None
+        confirmed_gap = requested_gap = None
+        detour_goal = detour_route = None
+        returned_to_target = False
+        direct_assessment = ''
+        approach_budget = 0.0
+        approach_turn = None
+        speculative = evidence and observation.get('pipeline', {}).get('speculative')
+
+        async def forecast_continuation(view):
+            verification = (
+                'The rover still stops at the boundary. You may plan conditionally on a new, '
+                'matching endpoint visual report and fresh collision checks before motion. '
+                'Answer No if that confirmation alone would be insufficient. '
+                if speed_mode and observation['pipeline'].get('requires_endpoint_visual_confirmation') else '')
+            output = await forward(prompt(verification +
+                'FORECAST CONTINUATION: Assume all committed_remaining_actions succeed. '
+                'At the conditional task_context/planned_start_pose, is ADDITIONAL locomotion '
+                'justified for a remaining instruction requirement? Answer No if pending work '
+                'would satisfy the requested movement, or the next step needs fresh measured '
+                'verification; choose S at the boundary in that case. Do not repeat pending '
+                'work. This is not a claim of completion now. Answer exactly Yes or No:'),
+                cache_view=view)
+            if not torch.isfinite(output.logits.float()).all():
+                raise FloatingPointError('Non-finite forecast decision logits')
+            probabilities, tokens = binary_probabilities(output.logits.float(), self.tokens)
+            record('forecast_continuation_checked', probabilities=dict(zip(('yes', 'no'), probabilities)))
+            return probabilities, tokens
+
+        forecast_probe = None
         try:
             record('context_prepared', **context_budget)
             record("observation_prefill_started", rank=self.rank)
             common_view, prefix_lease, prefill_metrics = await self.prefill_observation(
-                inputs, system, common, live_task)
+                inputs, system, common, live_task,
+                **({"fp8_wide_prefill": True} if wide_prefill else {}),
+                **({"cache_task_prefix": True} if cache_task_prefix else {}))
             record("observation_prefilled", tokens=int(inputs["input_ids"].numel()), **prefill_metrics)
             if evidence:
-                visual_scope = await task_visual_scope(self, observation['instruction'], prompt) if split_vision else None
+                if split_vision:
+                    visual_scope = await task_visual_scope(self, observation['instruction'], prompt, precision=continuous)
+                precision_approach = visual_scope == 'P'
+                if precision_approach:
+                    visual_scope = 'A'  # A precise approach is still a single-target visual task.
                 if prepared_observer is not None:
                     # The exact endpoint image was analysed during execution.
                     # Import its completed report; do not decode the observer again.
                     traces[0] = self.encode(prepared_observer)
                     if not merge_observer:
-                        await llm.forward(prompt('Use the validated analysis of this exact camera frame:')
+                        await forward(prompt('Use the validated analysis of this exact camera frame:')
                                           + traces[0] + self.encode('<|im_end|>\n'),
                                           cache_view=common_view+[vision], return_logits=False)
                     record('observer_reused', camera_stamp=observation['camera_stamp'], merged=merge_observer)
@@ -731,11 +866,17 @@ class AsyncCandidatePolicy:
                     frame = target_vision.snapshot_frame(observation)
 
                     async def observe_forward(tokens, **kwargs):
-                        return await llm.forward(tokens, cache_view=common_view+[vision], **kwargs)
+                        return await forward(tokens, cache_view=common_view+[vision], **kwargs)
 
-                    report, frame_metrics = await inspect_frame(
-                        self, camera, observation['instruction'], visual_state, visual_scope in ('A', 'T'))
-                    record('frame_prefilled', **frame_metrics)
+                    report = None
+                    if continuous:
+                        record('shared_camera_report_started')
+                        report = await inspect_shared_frame(self, common_view, prompt,
+                                                            visual_state, visual_scope in ('A', 'T'), compact=True)
+                    if report is None or report['scene'] == 'unknown':
+                        report, frame_metrics = await inspect_frame(
+                            self, camera, observation['instruction'], visual_state, visual_scope in ('A', 'T'))
+                        record('frame_prefilled', **frame_metrics)
                     # This report is about IMAGE 1, even if a newer motion frame
                     # was observed. The rover checks timestamps before merging it.
                     visual_state['latest_frame'] = None
@@ -746,10 +887,24 @@ class AsyncCandidatePolicy:
                     record('target_scene_observed', target_status=report['status'])
                 else:
                     await stream(0, vision, task_policy.TRAJECTORY_EVIDENCE_PROMPT)
-                    await llm.forward(self.encode('<|im_end|>\n'),
+                    await forward(self.encode('<|im_end|>\n'),
                                       cache_view=common_view+[vision], return_logits=False)
                 assessment = task_policy.COMMITTED_ASSESSMENT_PROMPT
-                target = estimate(visual_state, observation) if visual_scope in ('A', 'T') else None
+                if precision_approach:
+                    assessment += (' The requested final gap applies at the endpoint. Distinguish it from '
+                                   'step length. Camera appearance, lidar sector minima, and swept-body '
+                                   'clearance cannot establish the distance to the identified target.')
+                target = estimate(visual_state, observation, calibrated_camera) if visual_scope in ('A', 'T') else None
+                if precision_approach and calibrated_camera and not speculative:
+                    requested_gap = explicit_final_gap(observation['instruction'])
+                    if requested_gap is not None:
+                        confirmed_gap = matched_target_gap(observation, visual_state, calibrated_camera)
+                    if confirmed_gap is not None:
+                        assessment += (f'\nOne camera-associated lidar cluster across the current visible target '
+                                       f'indicates {confirmed_gap:.3f} m axial clearance from the front of the body. '
+                                       f'The requested final gap is {requested_gap:.3f} m. '
+                                       'Association and measurement have uncertainty; never infer arrival from front sector minima.')
+                        record('target_scan_associated', front_gap_m=confirmed_gap, requested_gap_m=requested_gap)
                 if target and target.bearing(observation['pose'])[1] < math.pi / 2:
                     target_geometry = target.describe(observation['pose'])
                     assessment += (
@@ -762,6 +917,56 @@ class AsyncCandidatePolicy:
                     if visual_scope == 'A':
                         preference = TrajectoryPreference(target, observation, state['available_translations'],
                                                           state['valid_choices'], turn_labels)
+                if (precision_approach and target and horizon > 1 and not speculative
+                        and not rationale_enabled and not unprotected):
+                    approach_budget = clear_approach_budget(visual_state, target, observation,
+                                                           state['available_translations'], state['valid_choices'])
+                    if confirmed_gap is not None:
+                        approach_budget = min(approach_budget, max(0., confirmed_gap-requested_gap-.02))
+                    if not approach_budget:
+                        approach_turn = clear_approach_alignment(visual_state, target, observation,
+                                                                state['valid_choices'])
+                if continuous and mission and visual_scope == 'A' and not observation.get('pipeline', {}).get('speculative'):
+                    from .mission_context import reacquisition_leg, target_detour, target_return_leg
+
+                    target_reacquisition, recovery = reacquisition_leg(observation, visual_state)
+                    if enabled(experiment, SUBGOALS):
+                        target_status = visual_state['target']['status']
+                        current = (visual_state['target'].get('last_seen') or {}).get('stamp') == observation['camera_stamp']
+                        direct_clear = (target_status == 'visible' and current
+                                        and visual_state.get('scene_directions', {}).get('center') == 'O'
+                                        and 'G' in state['valid_choices'])
+                        active = mission.get('subgoal') or {}
+                        return_goal = mission.get('target_return')
+                        returned_to_target = bool(return_goal and target_status == 'visible' and current)
+                        if active.get('kind') == 'target_detour':
+                            if direct_clear:
+                                route = None
+                            elif route:
+                                detour_goal, detour_route = active, route
+                                recovery = None
+                        elif return_goal and not returned_to_target:
+                            turn_back = target_return_leg(observation, visual_state, return_goal)
+                            if turn_back:
+                                recovery = turn_back
+                                assessment += ('\nThe detour waypoint has been passed. Turn toward the remembered '
+                                               'target bearing from this side before returning to the old viewpoint.')
+                        elif not approach_turn and not approach_budget and (confirmed_gap is None or confirmed_gap > .25):
+                            detour_goal, detour_route = target_detour(observation, visual_state, target)
+                            if detour_route and all(label in ('S', 'Z') for label in state['valid_choices']):
+                                detour_goal = detour_route = None
+                        if detour_route:
+                            route = detour_route
+                            assessment += ('\nThe checked detour is an unfinished subgoal. Follow the selected '
+                                           'leg only while feasible, then look back toward the target. '
+                                           + json.dumps(detour_goal, separators=(',', ':')))
+                    if target_reacquisition:
+                        assessment += ('\nLast verified camera viewpoint: ' + json.dumps(target_reacquisition)
+                                       + '. This is the former rover pose. Use it to reacquire the target. '
+                                       'If checked is true, choose a different useful observation point.')
+                    if recovery:
+                        assessment += ('\nOne locally checked leg to regain the view: ' + json.dumps(recovery)
+                                       + '. Observe again at the end of the leg.')
                 if visual_scope == 'M' and mission:
                     passage, passage_goal = choose_passage(observation, visual_state.get('scene_directions', {}))
                     if passage:
@@ -773,8 +978,40 @@ class AsyncCandidatePolicy:
                             'A short recovery move is followed by reassessment, not continued blind retreat.'
                         )
                         record('passage_selected', goal=passage_goal, route=passage)
-                await stream(1,reason,assessment)
-                await llm.forward(self.encode('<|im_end|>\n'),cache_view=common_view+vision_context+[reason],return_logits=False)
+                if continuous and speculative and not rationale_enabled:
+                    # Avoid decoding spatial reasoning for an observation-only
+                    # boundary. A positive early probe still requires the full
+                    # reasoning and its normal final continuation check.
+                    probe_block = await llm.create_block()
+                    try:
+                        probe = await forecast_continuation(common_view + vision_context + [probe_block])
+                    finally:
+                        await llm.free_block(probe_block)
+                    if probe[0][1] >= .80:
+                        forecast_probe = probe
+                        record('spatial_assessment_skipped', reason='forecast_needs_endpoint_observation')
+                if forecast_probe is not None:
+                    pass
+                elif approach_turn:
+                    direct_assessment = (f'Checked alignment action {approach_turn} improves the current '
+                                         'bearing to the visible target. This turn ends the segment. '
+                                         'Observe again before translating. Target gap is unmeasured.\n')
+                    record('spatial_assessment_skipped', reason='checked_target_alignment')
+                elif approach_budget and confirmed_gap is None:
+                    direct_assessment = (f'Checked open approach permits a short straight segment up to '
+                                         f'{approach_budget:.2f} m before observing again. The requested '
+                                         'final gap is an endpoint condition. Target gap is unmeasured.\n')
+                    record('spatial_assessment_skipped', reason='checked_open_approach')
+                elif (continuous and confirmed_gap is None and target_geometry is not None and target.bearing(observation['pose'])[1] < .25
+                        and fast_clear_approach(
+                        visual_scope, visual_state, target.bearing(observation['pose'])[0], observation,
+                        state['available_translations'], state['valid_choices'])):
+                    direct_assessment = ('Current camera target sector: ' + json.dumps(target_geometry or {},
+                                         separators=(',', ':')) + '. This is not a measured target range.\n')
+                    record('spatial_assessment_skipped', reason='visible_aligned_clear_approach')
+                else:
+                    await stream(1,reason,assessment)
+                    await forward(self.encode('<|im_end|>\n'),cache_view=common_view+vision_context+[reason],return_logits=False)
             else:
                 tasks = [
                     asyncio.create_task(
@@ -811,8 +1048,22 @@ class AsyncCandidatePolicy:
             # its measured-object completion and independent evaluation rules.
             if evidence:
                 allowed = [label for label in state['valid_choices'] if label != 'Z']
-                if passage:
+                if confirmed_gap is not None:
+                    budget = max(0., confirmed_gap - requested_gap + .01)
+                    allowed = [label for label in allowed if label not in ('F', 'G')
+                               or spec[action_plan.LABELS[label]]['max_distance_m'] <= budget]
+                if approach_turn and approach_turn in allowed:
+                    allowed = [approach_turn]
+                elif approach_budget:
+                    allowed = [label for label in allowed if label not in ('B', 'C')]
+                elif passage:
                     allowed = passage_labels([], passage, spec, allowed)
+                elif recovery and visual_state['target']['status'] == 'not_visible':
+                    checked = passage_labels([], recovery, spec, allowed)
+                    if checked != ['S']:
+                        allowed = checked
+                    else:
+                        recovery = None
             else:
                 allowed = labels if direct else labels + ["W"]
             completion_scores = None
@@ -821,23 +1072,40 @@ class AsyncCandidatePolicy:
             selected_token = None
             action_token_support = []
             choice_prefix = []
-            if evidence and observation.get('pipeline',{}).get('speculative'):
-                output = await llm.forward(prompt(
-                    'FORECAST CONTINUATION: Assume all committed_remaining_actions succeed. '
-                    'At the conditional task_context/planned_start_pose, is ADDITIONAL locomotion '
-                    'justified for a remaining instruction requirement? Answer No if pending work '
-                    'would satisfy the requested movement, or the next step needs fresh measured '
-                    'verification; choose S at the boundary in that case. Do not repeat pending '
-                    'work. This is not a claim of completion now. Answer exactly Yes or No:'),
-                    cache_view=decision_view())
-                if not torch.isfinite(output.logits.float()).all():
-                    raise FloatingPointError('Non-finite forecast decision logits')
-                forecast_probs, forecast_tokens = binary_probabilities(output.logits.float(),self.tokens)
-                record('forecast_continuation_checked', probabilities=dict(zip(('yes','no'),forecast_probs)))
+            if speculative:
+                forecast_probs, forecast_tokens = forecast_probe or await forecast_continuation(decision_view())
                 if forecast_probs[1] >= forecast_probs[0]:
                     selected='S';allowed=['S'];scores=[1.0]
                 else:
                     choice_prefix=[forecast_tokens[0]]+self.encode('<|im_end|>\n')
+            minimum_active = 0
+            distance_limit = approach_budget or None
+            if confirmed_gap is not None:
+                gap_limit = max(0., confirmed_gap - requested_gap + .01)
+                distance_limit = min(distance_limit, gap_limit) if distance_limit is not None else gap_limit
+            ordinary_target_approach = (continuous and visual_scope == 'A' and not unprotected
+                                        and not (route or recovery or approach_turn))
+            can_extend = (minimum and not approach_turn
+                          and (confirmed_gap is None or abs(confirmed_gap - requested_gap) > .03))
+            ordinary_navigation = (selected is None and (can_extend or ordinary_target_approach)
+                                   and await task_allows_minimum(self, observation['instruction'], prompt))
+            if can_extend and ordinary_navigation:
+                minimum_active = minimum
+            bounded_reverse = ordinary_target_approach and ordinary_navigation
+            scene_directions = (visual_state or {}).get('scene_directions') or {}
+            returned = (mission or {}).get('longitudinal_return')
+            aligned_target = (target_geometry and target_geometry.get('camera_report') == 'seen'
+                              and abs(target_geometry['body_bearing_deg']) <= 12
+                              and scene_directions.get('center') == 'O')
+            change_view = bool(bounded_reverse and returned and not aligned_target)
+            if change_view:
+                record('longitudinal_recovery', **returned)
+                direct_assessment += (
+                    'Measured forward and reverse legs returned almost to the same pose. '
+                    'Look from a different checked heading to reacquire the target. '
+                    'Choose one short checked turn if the current view permits it. '
+                    'Request a fresh observation if no turn is suitable.\n'
+                )
             task_reminder=''
             if evidence and getattr(self.args,'task_reminder',True):
                 literal=observation.get('instruction','')
@@ -854,8 +1122,8 @@ class AsyncCandidatePolicy:
                     "A nearby object of another color/class is not the target. "
                     "Use actual RGB and the measured object facts. Answer exactly Yes or No:"
                 )
-                output = await llm.forward(
-                    prompt(task_reminder+completion_prompt),
+                output = await forward(
+                    prompt(task_reminder+direct_assessment+completion_prompt),
                     cache_view=decision_view() if live_task else common_view + [choice],
                 )
                 binary = output.logits.float()
@@ -869,7 +1137,8 @@ class AsyncCandidatePolicy:
                 ]
                 completion_scores = dict(zip(("yes", "no"), probabilities))
                 record("completion_checked", probabilities=completion_scores)
-                if probabilities[0] > probabilities[1]:
+                distance_compatible = confirmed_gap is None or abs(confirmed_gap - requested_gap) <= .03
+                if probabilities[0] > probabilities[1] and distance_compatible:
                     selected = "Z"
                     allowed = ["Z", "W"]
                     scores = probabilities
@@ -904,10 +1173,16 @@ class AsyncCandidatePolicy:
                      if evidence else "observed free space. End early with S if more evidence is needed. ") +
                     "Output only comma-separated action letters. First action:"
                 )
-            instruction=task_reminder+instruction
+            instruction=task_reminder+direct_assessment+instruction
             selected_route = None
             if selected is None:
-                output = await llm.forward(
+                if change_view:
+                    allowed = approach_recovery_choices(allowed, observation, returned=True)
+                elif bounded_reverse:
+                    if scene_directions.get('center') == 'B':
+                        allowed = [label for label in allowed if label not in ('F', 'G')]
+                    allowed = approach_recovery_choices(allowed, observation)
+                output = await forward(
                     choice_prefix + prompt(instruction), cache_view=decision_view()
                 )
                 if evidence:
@@ -925,6 +1200,8 @@ class AsyncCandidatePolicy:
                 selected=allowed[index]
             if passage and selected != "Z":
                 selected_route = passage
+            elif recovery and selected not in ('Z', 'S') and selected in route_labels([], recovery, spec):
+                selected_route = recovery
             elif route and visual_scope != 'M' and not unprotected and selected not in ("S", "Z"):
                 # The current selector can decline the proposal with its first action.
                 # Once it accepts the first primitive, preserve that branch for this plan.
@@ -932,20 +1209,44 @@ class AsyncCandidatePolicy:
                     selected_route = route
             plan_labels = []
             step_probabilities = []
+            checked_approach_steps = 0
+            recover_then_observe = change_view or (bounded_reverse and selected in ('B', 'C'))
             if trajectory and selected != "Z":
                 plan_labels.append(selected)
                 step_probabilities.append(dict(zip(allowed, scores)))
-                while len(plan_labels) < horizon and plan_labels[-1] != "S":
-                    output = await llm.forward(
+                checked_straight_segment = approach_budget and selected in ('F', 'G') and selected_route is None
+                if checked_straight_segment:
+                    prefix = extend_clear_approach(selected, approach_budget, state['available_translations'],
+                                                   spec, turn_labels, horizon, minimum=minimum_active)
+                    if len(prefix) > 1:
+                        plan_labels = prefix
+                        checked_approach_steps = len(prefix) - 1
+                        step_probabilities.extend({label: 1.0} for label in prefix[1:])
+                        record('checked_approach_segment', budget_m=round(approach_budget, 3), actions=prefix)
+                while (not checked_approach_steps and not (minimum_active and checked_straight_segment)
+                       and not approach_turn and not recover_then_observe and len(plan_labels) < horizon
+                       and plan_labels[-1] != "S"):
+                    if selected_route is recovery and recovery and route_labels(plan_labels, recovery, spec) == {'S'}:
+                        break
+                    output = await forward(
                         [selected_token if selected_token is not None else one_token(self.tokens, plan_labels[-1])] + self.encode(","),
                         cache_view=decision_view(),
                     )
                     labels = ([k for k,v in action_plan.LABELS.items() if v in observation.get("action_spec",{})] if unprotected else admissible(plan_labels,state.get("available_translations",[]),spec,turn_labels) if evidence else ["F","L","R","S"])
-                    if passage:
-                        labels = passage_labels(plan_labels, passage, spec, labels)
+                    if confirmed_gap is not None and all(code in ('F', 'G') for code in plan_labels):
+                        remaining_gap = confirmed_gap - requested_gap + .01 - sum(
+                            spec[action_plan.LABELS[code]]['max_distance_m'] for code in plan_labels)
+                        labels = [code for code in labels if code not in ('F', 'G')
+                                  or spec[action_plan.LABELS[code]]['max_distance_m'] <= remaining_gap]
+                    if passage or (selected_route is recovery and recovery and visual_state['target']['status'] == 'not_visible'):
+                        labels = passage_labels(plan_labels, selected_route, spec, labels)
                     elif selected_route is not None:
                         on_route = route_labels(plan_labels, selected_route, spec)
                         labels = [label for label in labels if label in on_route]
+                    if minimum_active:
+                        labels = minimum_step_choices(plan_labels, labels, minimum_active, observation,
+                                                      state['available_translations'], distance_limit=distance_limit,
+                                                      scene_directions=scene_directions)
                     if evidence:
                         distribution=self.label_distribution(output.logits,labels,error="Non-finite trajectory logits")
                         probabilities=distribution.probabilities
@@ -962,6 +1263,25 @@ class AsyncCandidatePolicy:
                     plan_labels.append(labels[index])
                     step_probabilities.append(dict(zip(labels, probabilities)))
                 record("trajectory_generated", actions=plan_labels)
+            minimum_result = None
+            if minimum:
+                motion_steps = sum(label != 'S' for label in plan_labels)
+                shortfall = None
+                if motion_steps < minimum:
+                    if selected == 'Z':
+                        shortfall = 'task_complete'
+                    elif speculative and forecast_probs[1] >= forecast_probs[0]:
+                        shortfall = 'forecast_refresh'
+                    elif (recover_then_observe or approach_turn or approach_budget
+                          or selected_route is not None or confirmed_gap is not None):
+                        shortfall = 'observation_boundary'
+                    elif selected == 'S':
+                        shortfall = 'model_requested_observation'
+                    else:
+                        shortfall = 'no_checked_continuation' if minimum_active else 'task_boundary'
+                minimum_result = dict(requested=minimum, planned_motion_steps=motion_steps, shortfall_reason=shortfall)
+                record('trajectory_minimum', **minimum_result)
+
             selected_plan=None
             rationale_consistency=None
             if rationale_enabled:
@@ -971,7 +1291,7 @@ class AsyncCandidatePolicy:
                 if selected=='Z':tail=[binary_tokens[0]]+self.encode('<|im_end|>\n')
                 elif selected_token is None:tail=[forecast_tokens[1]]+self.encode('<|im_end|>\n')
                 else:tail=[selected_token]+self.encode('<|im_end|>\n')
-                await llm.forward(tail,cache_view=decision_view(),return_logits=False)
+                await forward(tail,cache_view=decision_view(),return_logits=False)
             if evidence:
                 committed_actions=['stop'] if selected=='Z' else [action_plan.LABELS[c] for c in plan_labels]
                 selected_plan=make_plan(committed_actions,observation['pose'],spec,unprotected,selected=='Z')
@@ -1018,15 +1338,39 @@ class AsyncCandidatePolicy:
                 "runtime_metrics": {k:v-metrics_before.get(k,0) for k,v in
                     {**engine_stats,**cache_statistics(self)}.items()},
             }
+            if minimum_result is not None:
+                response['trajectory_minimum'] = minimum_result
+            if bounded_reverse and speculative:
+                response['ordinary_target_approach'] = True
+            if change_view:
+                response['longitudinal_recovery'] = returned
+            elif recover_then_observe:
+                response['approach_recovery'] = 'short_reverse_then_observe'
+            if experiment:
+                response['strategy5_experiment'] = experiment
+            if confirmed_gap is not None:
+                response['target_front_gap'] = dict(measured_m=confirmed_gap, requested_m=requested_gap,
+                                                    source='camera_associated_lidar_cluster')
             if mission:
                 response['mission_context'] = {**mission, 'route_accepted': selected_route is not None}
             if split_vision:
                 response['target_visual_state'] = visual_state
                 response['visual_task_scope'] = visual_scope
+                if approach_budget:
+                    response['advance_before_next_observation'] = dict(
+                        checked_budget_m=round(approach_budget, 3), added_forward_steps=checked_approach_steps)
+                if approach_turn and selected == approach_turn:
+                    response['target_alignment'] = action_plan.LABELS[approach_turn]
                 if passage and selected != 'Z':
                     response['passage_goal'] = passage_goal
+                if detour_goal and selected_route is detour_route:
+                    response['target_detour'] = detour_goal
+                if returned_to_target:
+                    response['target_return_confirmed'] = True
                 if target_geometry is not None:
                     response['target_geometry'] = target_geometry
+                if target_reacquisition is not None:
+                    response['target_reacquisition'] = target_reacquisition
             if selected_plan is not None:
                 response.update(selected_plan=selected_plan,rationale_consistency=rationale_consistency,
                                 rationale_enabled=rationale_enabled,
@@ -1059,8 +1403,8 @@ class AsyncCandidatePolicy:
                 rationale=task_policy.COMMITTED_RATIONALE_PROMPT+'\nCommitted plan: '+json.dumps(
                     {'actions':committed_actions,'task_complete':selected=='Z'},separators=(',',':'))
                 await stream(2,rationale_block,rationale)
-                await llm.forward(self.encode('<|im_end|>\n'),cache_view=common_view+vision_context+[reason,choice,rationale_block],return_logits=False)
-                review=await llm.forward(prompt(task_policy.RATIONALE_CONSISTENCY_PROMPT),
+                await forward(self.encode('<|im_end|>\n'),cache_view=common_view+vision_context+[reason,choice,rationale_block],return_logits=False)
+                review=await forward(prompt(task_policy.RATIONALE_CONSISTENCY_PROMPT),
                     cache_view=common_view+vision_context+[reason,choice,rationale_block])
                 review_scores,_=binary_probabilities(review.logits.float(),self.tokens)
                 rationale_consistency=dict(consistent=review_scores[0]>=review_scores[1],
@@ -1107,7 +1451,11 @@ class AsyncCandidatePolicy:
 
 
 async def run(args):
+    from robot_sim.candidate_nav import timing
     from robot_sim.candidate_nav.mission_context import PROTOCOLS as MISSION_PROTOCOLS
+    from robot_sim.candidate_nav.inference_admission import (
+        PolicyAdmission, ForecastAbandoned, check_forecast, forecast_abandoned,
+    )
 
     torch.set_num_threads(4 if getattr(args,'hardware_profile','legacy')=='h100' else 1)
     policy = AsyncCandidatePolicy(args)
@@ -1130,6 +1478,8 @@ async def run(args):
             if payload.get("protocol") == "candidate_generation_v1":
                 return await policy.propose(payload)
             return await policy.decide(payload, on_selection)
+        except ForecastAbandoned:
+            raise
         except Exception as error:
             import traceback
 
@@ -1148,14 +1498,17 @@ async def run(args):
                     continue
                 await evaluate(packet[0])
             return
-        lock = asyncio.Lock()
+        admission_queue = PolicyAdmission()
+        from robot_sim.candidate_nav.wire_images import (
+            COMPRESSION, FRAME_PREFIX, WireImages, compressed_length, decompress_request,
+        )
 
         async def keepalive():
             # Rank 1 waits in a timed Gloo broadcast even when no client is
             # connected. Keep that rendezvous alive between episodes.
             while True:
                 await asyncio.sleep(30)
-                async with lock:
+                async with admission_queue.slot(0):
                     if policy.world > 1:
                         dist.broadcast_object_list(
                             [{"keepalive": True}], src=0, group=policy.llm.engine.tp_cpu_group
@@ -1164,16 +1517,27 @@ async def run(args):
         async def handle_message(reader, writer, image_cache):
             sent = False
             payload={}
+            response=None
             memory_status=None
             received_at=time.monotonic()
             admission={}
+            trace = None
+            trace_scope = None
+            error_type = None
+            response_bytes = []
 
             def publish(response):
                 nonlocal sent
                 if memory_status is not None:response['memory_status']=memory_status
                 response['transport_keepalive']=payload.get('_transport_v')==2
-                response['server_timing']={**admission,'received_to_publish_s':time.monotonic()-received_at}
-                encoded=(json.dumps(response,allow_nan=False)+'\n').encode()
+                if response['transport_keepalive']:
+                    response['transport_request_compression'] = COMPRESSION
+                response['server_timing']={**admission,'received_to_publish_s':time.monotonic()-received_at,
+                                           'reply_ready_wall_s':time.time()}
+                with timing.span("server.serialize_response"):
+                    encoded=(json.dumps(response,allow_nan=False)+'\n').encode()
+                if trace is not None:
+                    response_bytes.append(len(encoded))
                 try:writer.write(encoded)
                 except (OSError,ConnectionError,RuntimeError):pass
                 # Socket failure must not alter the TP forward schedule. Both
@@ -1181,39 +1545,99 @@ async def run(args):
                 sent = True
 
             try:
-                payload = image_cache.decode(json.loads(await asyncio.wait_for(reader.readline(), 300)))
+                line = await asyncio.wait_for(reader.readline(), 300)
+                if not line:
+                    return False
+                wire_bytes = len(line)
+                encoded = None
+                if line.startswith(FRAME_PREFIX):
+                    encoded = await asyncio.wait_for(reader.readexactly(compressed_length(line)), 10)
+                    wire_bytes += len(encoded)
+                received_at = time.monotonic()
+                received_wall = time.time()
+                wire_start = time.perf_counter_ns()
+                if encoded is not None:
+                    line = await asyncio.to_thread(decompress_request, encoded)
+                parse_start = time.perf_counter_ns()
+                payload = json.loads(line)
+                if payload.pop("profile_timing", False) is True:
+                    trace = timing.Timing(wire_start)
+                    trace_scope = timing.current.set(trace)
+                    if encoded is not None:
+                        trace.add('server.inflate_request', wire_start, ended=parse_start)
+                    trace.add("server.parse_request_json", parse_start)
+                    admission.update(request_received_wall_s=received_wall, request_wire_bytes=wire_bytes)
+                with timing.span("server.restore_wire_images"):
+                    payload = image_cache.decode(payload)
                 if payload.get("health"):
                     response = {"ready": True, **policy.metadata}
                 else:
                     queued_at=time.monotonic()
-                    async with lock:
+                    background = payload.get("protocol") in MISSION_PROTOCOLS or payload.get("protocol") == "motion_visual_memory_v1"
+                    speculative = bool((payload.get("pipeline") or {}).get("speculative"))
+                    async with admission_queue.slot(2 if background else 1 if speculative else 0):
+                        if speculative and (reader.at_eof() or writer.is_closing()):
+                            return False
                         admission["queue_s"]=time.monotonic()-queued_at
                         original=payload
-                        payload=await memory.prepare(payload)
+                        with timing.span("server.retrieve_memory"):
+                            payload=await memory.prepare(payload)
                         memory_status=payload.get('_memory_status')
                         admission['memory_prepare_ms']=(memory_status or {}).get('prepare_ms')
                         if policy.world > 1:
                             dist.broadcast_object_list(
                                 [payload], src=0, group=policy.llm.engine.tp_cpu_group
                             )
-                        response = await evaluate(payload, publish)
-                        await memory.record(original,response)
+                        # Only TP=1 may abandon work after submission. No active
+                        # GPU future is canceled, so queued KV references can drain.
+                        check = (lambda: reader.at_eof() or writer.is_closing()) if speculative and policy.world == 1 else None
+                        request_scope = forecast_abandoned.set(check)
+                        try:
+                            check_forecast()
+                            with timing.span("server.evaluate"):
+                                response = await evaluate(payload, publish)
+                            check_forecast()
+                            with timing.span("server.record_memory"):
+                                await memory.record(original,response)
+                        finally:
+                            forecast_abandoned.reset(request_scope)
                 if sent and payload.get('response_mode')=='plan_stream_v1' and response.get('error'):
                     publish(dict(message_kind='rationale_error',snapshot_id=payload['snapshot_id'],map_version=payload['map_version'],error=response['error']))
                 elif not sent or payload.get('response_mode')=='plan_stream_v1' and response.get('message_kind')=='rationale_ready':
                     publish(response)
-                await writer.drain()
+                with timing.span("server.write_drain"):
+                    await writer.drain()
+            except ForecastAbandoned:
+                error_type = "forecast_abandoned"
+                print("FORECAST_ABANDONED " + json.dumps({
+                    "episode_id": payload.get("episode_id"), "snapshot_id": payload.get("snapshot_id"),
+                    "seconds": round(time.monotonic()-received_at, 3),
+                }), flush=True)
+                return False
             except Exception as error:
+                error_type = type(error).__name__
                 if not sent:
                     try:
                         publish({"error": str(error), "goal_id": "W"})
                         await writer.drain()
                     except ConnectionError:
                         pass
+            finally:
+                if trace is not None:
+                    timing.current.reset(trace_scope)
+                    summary = response or {}
+                    await asyncio.to_thread(timing.server_audit, dict(
+                        episode_id=payload.get("episode_id"), snapshot_id=payload.get("snapshot_id"),
+                        protocol=payload.get("protocol"), speculative=bool((payload.get("pipeline") or {}).get("speculative")),
+                        request_bytes=wire_bytes, request_json_bytes=len(line), response_bytes=response_bytes,
+                        queue_s=admission.get("queue_s"),
+                        error=error_type or summary.get("error"), spans=trace.spans,
+                        timeline=summary.get("timeline"), prefill=summary.get("prefill"),
+                        runtime_metrics=summary.get("runtime_metrics"),
+                        analysis_completed_latency_s=summary.get("analysis_completed_latency_s")))
             return sent and not writer.is_closing() and payload.get('_transport_v')==2
 
         async def handle(reader, writer):
-            from robot_sim.candidate_nav.wire_images import WireImages
             image_cache=WireImages()
             try:
                 while not reader.at_eof():

@@ -191,6 +191,7 @@ class AsyncLLM:
         write_to: Optional[CacheBlock] = None,
         attention_mask: Optional[torch.Tensor] = None,
         return_logits: bool = True,
+        fp8_wide_prefill: bool = False,
     ) -> CausalLMOutput:
         """Run a single forward pass on the LM with the specified cache view,
         adding the new KVs to *write_to* — the unified async forward, covering (conditional) prefill,
@@ -219,6 +220,7 @@ class AsyncLLM:
         Returns a :class:`CausalLMOutput` whose ``.logits`` is the raw (un-
         sampled) last-position ``[vocab]`` row when *return_logits* is set,
         and whose ``.block`` is the resolved write block.
+        ``fp8_wide_prefill`` opts this prefill into the wide Hopper Triton tile.
         """
         ctx = cache_view if isinstance(cache_view, AsyncContext) else None
         view: CacheView = list(ctx.cache_view if ctx is not None else (cache_view or []))
@@ -293,6 +295,7 @@ class AsyncLLM:
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
             mm_token_type_ids=mm_token_type_ids,
+            **({"fp8_wide_prefill": True} if fp8_wide_prefill else {}),
         )
         self._work_event.set()
         return CausalLMOutput(logits=await future, block=write_to)

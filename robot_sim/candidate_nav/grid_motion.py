@@ -51,6 +51,9 @@ class GridMotion:
         cos, sin = math.cos(grid.yaw), math.sin(grid.yaw)
         self.grid_rotation = np.asarray([[cos, -sin], [sin, cos]])
         self.origin = np.asarray(grid.origin[:2])
+        values = grid.values
+        blocked = (values < 0) | (values > 35)
+        self.blocked_counts = np.pad(blocked, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
         self.initial = self.contacts(pose)
         self.deep_overlap = False
 
@@ -104,6 +107,25 @@ class GridMotion:
         return all(cell in previous and area <= previous[cell] + _EPS
                    for cell, area in current.items())
 
+    def empty_bounds(self, x, y, yaw, length_padding=0.0):
+        """Vectorized proof of no contact. All other cases use polygon clipping."""
+        relative = yaw - self.grid.yaw
+        cos, sin = np.abs(np.cos(relative)), np.abs(np.sin(relative))
+        length = self.half_length + length_padding
+        half_x = (length*cos + self.half_width*sin) / self.resolution
+        half_y = (length*sin + self.half_width*cos) / self.resolution
+        centres = (np.column_stack((x, y)) - self.origin) @ self.grid_rotation / self.resolution
+        half = np.column_stack((half_x, half_y))
+        low = np.floor(centres - half - 1e-9).astype(int)
+        high = np.floor(centres + half + 1e-9).astype(int) + 1
+        height, width = self.grid.values.shape
+        inside = ((low >= 0) & (high <= (width, height))).all(axis=1)
+        x0, y0 = low[inside].T
+        x1, y1 = high[inside].T
+        counts = self.blocked_counts
+        inside[inside] = counts[y1, x1] - counts[y0, x1] - counts[y1, x0] + counts[y0, x0] == 0
+        return inside
+
     def turn(self, delta):
         if self.deep_overlap:
             return None
@@ -111,8 +133,12 @@ class GridMotion:
         x, y, yaw = self.pose
         max_angle = min(0.08, self.resolution / (4 * math.hypot(self.half_length, self.half_width)))
         samples = math.ceil(abs(delta) / max_angle)
-        for index in range(1, samples+1):
-            current = self.contacts((x, y, yaw + delta * index / samples))
+        if not samples:
+            return previous
+        angles = np.array([yaw + delta * index / samples for index in range(1, samples+1)])
+        empty = self.empty_bounds(np.full(samples, x), np.full(samples, y), angles)
+        for angle, clear in zip(angles, empty):
+            current = {} if clear else self.contacts((x, y, angle))
             if not self._no_increase(current, previous):
                 return None
             previous = current
@@ -123,8 +149,14 @@ class GridMotion:
         cos, sin = direction * math.cos(heading), direction * math.sin(heading)
         spacing = self.resolution / 2
         distance = 0.0
-        for index in range(1, math.floor(1.0 / spacing + _EPS) + 1):
-            end = index * spacing
+        ends = np.arange(1, math.floor(1.0 / spacing + _EPS) + 1) * spacing
+        mid = ends - spacing / 2
+        empty = self.empty_bounds(x+cos*mid, y+sin*mid, np.full_like(mid, heading), spacing/2)
+        for end, clear in zip(ends, empty):
+            if clear:
+                previous = {}
+                distance = end
+                continue
             midpoint = end - spacing / 2
             # A straight sweep is a longer rectangle. This also checks corners
             # between samples and forbids any new overlap inside a touched cell.
@@ -134,4 +166,4 @@ class GridMotion:
             previous = self.contacts((x+cos*end, y+sin*end, heading)) if swept else {}
             if not self.initial or sum(previous.values()) < self.initial_area - _EPS:
                 distance = end
-        return distance
+        return float(distance)

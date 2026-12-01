@@ -88,6 +88,27 @@ class TargetVisionTests(unittest.TestCase):
 
 
 class MotionProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_observer_uses_existing_rgb_and_releases_its_private_block(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from robot_sim.candidate_nav.target_vision_policy import inspect_shared_frame
+
+        common, scratch = object(), object()
+        llm = SimpleNamespace(create_block=AsyncMock(return_value=scratch),
+                              forward=AsyncMock(), free_block=AsyncMock())
+
+        async def decode(policy, forward, prompt, state, has_target, *, shared_camera, compact):
+            self.assertTrue(shared_camera)
+            await forward([3, 7])
+            return {'status': 'none', 'scene': 'Open floor.'}
+
+        with patch('robot_sim.candidate_nav.target_vision_policy.read_frame', side_effect=decode):
+            report = await inspect_shared_frame(SimpleNamespace(llm=llm), [common], None, {}, False)
+        self.assertEqual(report['scene'], 'Open floor.')
+        llm.forward.assert_awaited_once_with([3, 7], cache_view=[common, scratch])
+        llm.free_block.assert_awaited_once_with(scratch)
+
     async def test_split_motion_prefills_one_image_per_frame_without_scene_history(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

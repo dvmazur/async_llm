@@ -33,7 +33,7 @@ strategy=1
 for ((i=0; i<${#args[@]}; i++)); do
     if [[ ${args[i]} == --strategy ]]; then strategy=${args[i+1]}; fi
 done
-if [[ $strategy == 3 || $strategy == 4 ]]; then
+if [[ $strategy == 3 || $strategy == 4 || $strategy == 5 ]]; then
     python3 -m robot_sim.candidate_nav.live_waypoint "$@"
     exit
 fi

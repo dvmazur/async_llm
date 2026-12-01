@@ -5,6 +5,7 @@ import math
 import time
 
 from .action_plan import pose_matches, rollout, validate_response
+from . import timing
 
 
 class ActionPlanExecutor:
@@ -12,6 +13,9 @@ class ActionPlanExecutor:
 
     async def execute_plan(self, reply, observation, created):
         validate_response(reply, observation)
+        started = time.monotonic()
+        received = (reply.get('transport_timing') or {}).get('reply_received_mono_s')
+        first_command_logged = False
         actions = reply['actions']
         odom_control=getattr(self,'execution_frame','map')=='odom'
         read_pose=self.get_control_pose if odom_control else self.get_pose
@@ -36,6 +40,7 @@ class ActionPlanExecutor:
                 outcome = 'stale_decision'
             else:
                 for index, action in enumerate(actions):
+                    step_clock = time.monotonic()
                     self.trajectory_progress = {'plan_id': plan_id, 'step': index + 1,
                                                 'total': len(actions), 'actions': actions}
                     if self.finished.is_set():
@@ -48,6 +53,7 @@ class ActionPlanExecutor:
                     if measured_pose is None:
                         outcome = 'pose_unavailable'
                         break
+                    step_start = measured_pose
                     if not pose_matches(measured_pose, expected[index]):
                         outcome = 'trajectory_deviation'
                         break
@@ -64,10 +70,14 @@ class ActionPlanExecutor:
                         self.continuous_handoff = ('max_distance_m' in self.action_spec[action]
                             and 'max_distance_m' in next_spec
                             and self.action_spec[action]['linear_m_s']==next_spec['linear_m_s'])
+                    if hasattr(self, 'before_trajectory_step'):
+                        self.before_trajectory_step(plan_id, actions[index:], expected[-1])
+                    command_clock = time.monotonic()
                     if getattr(self, 'closed_loop_targets', False):
                         record = await self.execute_action(action, target_pose=expected[index + 1])
                     else:
                         record = await self.execute_action(action)
+                    returned_clock = time.monotonic()
                     if hasattr(self, 'collect_motion_frame'):
                         self.collect_motion_frame(force=True)
                     executed += 1
@@ -79,8 +89,17 @@ class ActionPlanExecutor:
                         angle_limit = nominal_angle/2
                     measured_pose = read_pose()
                     target = expected[index + 1]
-                    if record['outcome'] == 'duration_complete' and not pose_matches(
-                            measured_pose, target, angle_limit):
+                    if (record['outcome'] == 'duration_complete' and nominal_angle is not None
+                            and hasattr(self, 'can_rebase_after_turn')
+                            and self.can_rebase_after_turn(action, step_start, measured_pose, target)):
+                        expected[index+1:] = rollout(measured_pose, actions[index+1:], self.action_spec)
+                        map_pose = self.get_pose()
+                        if map_pose is not None:
+                            self.active_route = [list(p[:2]) for p in rollout(map_pose, actions[index+1:], self.action_spec)]
+                        record['rebased_after_turn'] = True
+                        self.log('events', dict(event='trajectory_rebased_after_turn', plan_id=plan_id,
+                                                step=index, planned_pose=target, measured_pose=measured_pose))
+                    elif record['outcome'] == 'duration_complete' and not pose_matches(measured_pose, target, angle_limit):
                         record = {**record, 'outcome': 'insufficient_progress_or_deviation'}
                         if measured_pose is not None:
                             angle_error = measured_pose[2] - target[2]
@@ -90,7 +109,7 @@ class ActionPlanExecutor:
                                                                      math.cos(angle_error)), 4),
                                 'heading_limit_rad': round(angle_limit, 4),
                             }
-                    measured = {key: record[key] for key in ('action', 'outcome', 'clearance', 'deviation', 'stopped_at_target')
+                    measured = {key: record[key] for key in ('action', 'outcome', 'clearance', 'deviation', 'stopped_at_target', 'rebased_after_turn')
                                 if key in record}
                     start, end = ((record.get('control_start_pose'),record.get('control_end_pose')) if odom_control else (record.get('start_pose'),record.get('end_pose')))
                     if start is not None and end is not None:
@@ -110,6 +129,19 @@ class ActionPlanExecutor:
                         record = {**record,'outcome':'insufficient_progress_or_deviation'}
                     self.log('events', {'event': 'trajectory_step', 'plan_id': plan_id,
                                         'step': index, **record})
+                    first_command = record.get('first_motor_command_mono_s')
+                    timing.rover_event(self, 'trajectory_step', snapshot_id=plan_id, step=index,
+                                       action=action, outcome=record['outcome'],
+                                       prepare_s=command_clock-step_clock,
+                                       execute_s=returned_clock-command_clock,
+                                       feedback_and_log_s=time.monotonic()-returned_clock,
+                                       first_motor_command_s=(first_command-command_clock if first_command is not None else None))
+                    if first_command is not None and received is not None and not first_command_logged:
+                        self.log('events', dict(event='plan_delivery_to_motor', plan_id=plan_id,
+                                                prefetched=bool(observation.get('pipeline', {}).get('speculative')),
+                                                receive_to_first_command_s=first_command-received,
+                                                execution_start_to_first_command_s=first_command-started))
+                        first_command_logged = True
                     if record['outcome'] != 'duration_complete':
                         outcome = record['outcome']
                         break
@@ -127,8 +159,10 @@ class ActionPlanExecutor:
             raise
         finally:
             self.continuous_handoff = False
-            self.stop_pub.armed = False
-            self.stop_pub.stop()
+            if not (outcome == 'completed' and hasattr(self, 'keep_motion_at_plan_end')
+                    and self.keep_motion_at_plan_end()):
+                self.stop_pub.armed = False
+                self.stop_pub.stop()
             self.active_route = []
             self.trajectory_progress = None
             self.action_label = 'stop'

@@ -7,6 +7,10 @@ from .direct_control import LIVE_ACTION_SPEC
 
 PROTOCOL = "action_trajectory_v1"
 MAX_STEPS = 32
+MINIMUM_SHORTFALLS = frozenset({
+    'task_complete', 'task_boundary', 'forecast_refresh',
+    'observation_boundary', 'no_checked_continuation', 'model_requested_observation',
+})
 LABELS = {"F": "forward", "L": "left", "R": "right", "S": "stop", "G": "creep_forward", "B": "backward", "C": "creep_backward"}
 LABELS.update(Q='left_11_25', E='right_11_25', A='left_45', D='right_45')
 ACTION_LABELS = {action: label for label, action in LABELS.items()}
@@ -58,6 +62,15 @@ def trajectory_steps(value):
     return count
 
 
+def minimum_trajectory_steps(observation):
+    requested = observation.get('min_trajectory_steps')
+    if requested is None:
+        return 0
+    if type(requested) is not int or not 1 <= requested <= trajectory_steps(observation['trajectory_steps']):
+        raise ValueError('Minimum trajectory steps must be between 1 and the trajectory horizon')
+    return requested
+
+
 def validate_response(response, observation):
     limit = trajectory_steps(observation["trajectory_steps"])
     actions = response.get("actions")
@@ -69,6 +82,19 @@ def validate_response(response, observation):
         raise ValueError("Invalid trajectory length")
     if any(not isinstance(action, str) or action not in LABELS.values() for action in actions):
         raise ValueError("Unknown trajectory action")
+    minimum = minimum_trajectory_steps(observation)
+    if minimum:
+        movement_steps = sum(action != 'stop' for action in actions)
+        result = response.get('trajectory_minimum')
+        reason = result.get('shortfall_reason') if isinstance(result, dict) else None
+        if (not isinstance(result, dict) or type(result.get('requested')) is not int
+                or result['requested'] != minimum or type(result.get('planned_motion_steps')) is not int
+                or result['planned_motion_steps'] != movement_steps
+                or (movement_steps >= minimum and reason is not None)
+                or (movement_steps < minimum and (not isinstance(reason, str) or reason not in MINIMUM_SHORTFALLS))
+                or ((reason == 'task_complete') != (response.get('task_complete') is True))
+                or (reason == 'forecast_refresh' and not (observation.get('pipeline') or {}).get('speculative'))):
+            raise ValueError('Missing or inconsistent minimum trajectory result')
     if "stop" in actions[:-1]:
         raise ValueError("Stop must end a trajectory")
     if type(response.get("task_complete")) is not bool:

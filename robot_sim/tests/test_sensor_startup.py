@@ -1,4 +1,5 @@
 """Startup policy/recovery tests: no ROS, network or motor connections."""
+import ast
 import copy
 import fcntl
 import os
@@ -188,3 +189,35 @@ class ProbeAdapterTests(unittest.TestCase):
             p.receive('map',msg);self.assertNotIn('map',p.latest)
             msg.header.stamp.sec=101
             p.receive('map',msg);self.assertIs(p.latest['map'][0],msg)
+
+
+class RunDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ros_clock_jump_only_consumes_the_simulator_budget(self):
+        source = Path(health.__file__).with_name('agent.py')
+        agent_class = next(node for node in ast.parse(source.read_text()).body
+                           if isinstance(node, ast.ClassDef) and node.name == 'Agent')
+        observer = next(node for node in agent_class.body
+                        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'ros_observer')
+
+        for physical, expected in ((True, 'wall_budget'), (False, 'simulation_budget')):
+            with self.subTest(physical=physical):
+                times = iter((10., 301.))
+                wall = 0.
+                result = []
+                finished = SimpleNamespace(is_set=lambda: bool(result))
+                rover = SimpleNamespace(args=SimpleNamespace(physical=physical, wall_limit=300., sim_limit=300.),
+                                        started_wall=0., started_sim=1000., now=lambda: 1000. + wall + 353.274,
+                                        finished=finished, finish=result.append, _next_pose_update=400.)
+
+                async def next_tick(_):
+                    nonlocal wall
+                    if not finished.is_set():
+                        wall = next(times)
+
+                scope = dict(rclpy=SimpleNamespace(spin_once=lambda *_args, **_kwargs: None),
+                             time=SimpleNamespace(monotonic=lambda: wall),
+                             asyncio=SimpleNamespace(sleep=next_tick))
+                exec(compile(ast.Module(body=[observer], type_ignores=[]), str(source), 'exec'), scope)
+                await scope['ros_observer'](rover)
+                self.assertEqual(result, [expected])
+                self.assertEqual(wall, 301. if physical else 0.)

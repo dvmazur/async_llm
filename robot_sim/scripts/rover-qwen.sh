@@ -46,7 +46,7 @@ cleanup_server_transport() {
 usage() {
     cat <<'EOF'
 Usage:
-  ./rover-qwen.sh start [--server legacy|h100] [--gpu auto|0|1] [--model 27b|35b|122b] [--rover 80|107] --strategy 1|2|3|4 --task '...' [--trajectory-steps 5] [--duration 180] [--dry-run] [--disable-collision-protection] [--no-long-term-memory] [--no-plan-rationale] [--sub-strategy 1|2]
+  ./rover-qwen.sh start [--server legacy|h100] [--gpu auto|0|1] [--model 27b|35b|122b] [--rover 80|107] --strategy 1|2|3|4|5 --task '...' [--trajectory-steps 5] [--min-trajectory-steps N] [--resume-trajectory] [--profile-timing] [--strategy5-experiment 1|2|3|4] [--duration 180] [--no-view] [--dry-run] [--disable-collision-protection] [--no-long-term-memory] [--no-plan-rationale] [--sub-strategy 1|2]
   ./rover-qwen.sh stop
   ./rover-qwen.sh model-stop
   ./rover-qwen.sh deploy
@@ -66,13 +66,19 @@ Switching unloads our previous model; active runs must finish before switching.
 Both profiles use lidar odometry without IMU by default; --imu explicitly requires verified IMU.
 Live view: rover 80 at http://127.0.0.1:18770, rover 107 at http://127.0.0.1:18771.
 start prepares Qwen, rover and live view automatically. run is the low-level interface.
-Strategies: 1 geometric candidates, 2 Qwen-generated candidates, 3 single direction, 4 action sequence.
+Strategies: 1 geometric candidates, 2 Qwen-generated candidates, 3 single direction, 4 action sequence, 5 pipelined action sequence (H100).
 Strategy 4: persistent CPU memory is enabled by default; --no-long-term-memory disables it.
 Strategy 4: --sub-strategy 1 is the default; 2 adds memory and subgoal workers on H100.
 Strategy 4 on H100: --no-plan-rationale skips the post-plan explanation and its review.
-Strategy 4: --trajectory-steps sets the maximum actions per model request (1..32, default 5).
+Strategies 4 and 5: --trajectory-steps sets the maximum actions per model request (1..32, default 5).
 Strategy 4: --disable-collision-protection disables software obstacle filtering (not link/sensor checks).
+Strategy 5: --min-trajectory-steps sets a required number of movement steps up to --trajectory-steps.
+Strategy 5 uses the five-worker setup with mandatory collision protection.
+Strategy 5: --resume-trajectory rebases moderate turns and briefly waits for clear lidar scans.
 Stop ends the sequence early. Sensors and motion checks stay active during execution.
+Use --no-view with start to keep the live viewer stopped.
+Strategy 5: --strategy5-experiment selects 1 geometry, 2 subgoals, 3 inference, or 4 all.
+Strategy 5: --profile-timing records detailed rover, transport and Qwen timing.
 Use --dry-run with start to verify without motion. Run defaults to no motion.
 Smoke uses a CPU protocol fixture and never enables motion.
 EOF
@@ -80,6 +86,26 @@ EOF
 
 configure_trajectory() {
     trajectory_flags=()
+    if [[ -n $min_trajectory_steps ]]; then
+        if [[ $strategy != 5 ]]; then
+            echo '--min-trajectory-steps requires --strategy 5' >&2; exit 2
+        fi
+        if [[ ! $min_trajectory_steps =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
+            echo '--min-trajectory-steps must be an integer from 1 to 32' >&2; exit 2
+        fi
+    fi
+    if [[ -n $strategy5_experiment && ( $strategy != 5 || ! $strategy5_experiment =~ ^[1-4]$ ) ]]; then
+        echo '--strategy5-experiment requires --strategy 5 and a value from 1 to 4' >&2; exit 2
+    fi
+    if $profile_timing && [[ $strategy != 5 ]]; then
+        echo '--profile-timing requires --strategy 5' >&2; exit 2
+    fi
+    if $resume_trajectory && [[ $strategy != 5 ]]; then
+        echo '--resume-trajectory requires --strategy 5' >&2; exit 2
+    fi
+    if [[ $strategy == 5 && $server_profile != h100 ]]; then
+        echo '--strategy 5 requires --server h100' >&2; exit 2
+    fi
     if [[ -n $sub_strategy ]]; then
         if [[ $strategy != 4 || ! $sub_strategy =~ ^[12]$ ]]; then
             echo '--sub-strategy requires --strategy 4 and a value of 1 or 2' >&2; exit 2
@@ -88,33 +114,46 @@ configure_trajectory() {
             echo '--sub-strategy 2 requires --server h100' >&2; exit 2
         fi
     fi
-    if $memory_disabled && [[ $strategy != 4 ]]; then
-        echo '--no-long-term-memory requires --strategy 4' >&2; exit 2
+    if $memory_disabled && [[ $strategy != 4 && $strategy != 5 ]]; then
+        echo '--no-long-term-memory requires --strategy 4 or 5' >&2; exit 2
     fi
-    if $plan_rationale_disabled && [[ $strategy != 4 || $server_profile != h100 ]]; then
-        echo '--no-plan-rationale requires --server h100 and --strategy 4' >&2; exit 2
+    if $plan_rationale_disabled && [[ ( $strategy != 4 && $strategy != 5 ) || $server_profile != h100 ]]; then
+        echo '--no-plan-rationale requires --server h100 and --strategy 4 or 5' >&2; exit 2
     fi
     if $collision_disabled && [[ $strategy != 4 ]]; then
         echo "--disable-collision-protection requires --strategy 4" >&2; exit 2
     fi
-    if [[ $strategy == 4 ]]; then
+    if [[ $strategy == 4 || $strategy == 5 ]]; then
         trajectory_steps=${trajectory_steps:-5}
         if [[ ! $trajectory_steps =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
             echo '--trajectory-steps must be an integer from 1 to 32' >&2
             exit 2
         fi
         trajectory_flags=(--trajectory-steps "$trajectory_steps")
+        if [[ -n $min_trajectory_steps ]]; then
+            if (( min_trajectory_steps > trajectory_steps )); then
+                echo '--min-trajectory-steps cannot exceed --trajectory-steps' >&2; exit 2
+            fi
+            trajectory_flags+=(--min-trajectory-steps "$min_trajectory_steps")
+        fi
+        if $resume_trajectory; then trajectory_flags+=(--resume-trajectory); fi
+        if [[ -n $strategy5_experiment ]]; then trajectory_flags+=(--strategy5-experiment "$strategy5_experiment"); fi
+        if $profile_timing; then trajectory_flags+=(--profile-timing); fi
         if [[ $sub_strategy == 2 ]]; then trajectory_flags+=(--sub-strategy 2); fi
         if [[ $sub_strategy == 1 && $server_profile == h100 ]] && ! $plan_rationale_disabled; then
             trajectory_flags+=(--no-plan-rationale)
         fi
         if $plan_rationale_disabled; then trajectory_flags+=(--no-plan-rationale); fi
     elif [[ -n $trajectory_steps ]]; then
-        echo '--trajectory-steps requires --strategy 4' >&2
+        echo '--trajectory-steps requires --strategy 4 or 5' >&2
         exit 2
     fi
 }
 
+resume_trajectory=false
+profile_timing=false
+strategy5_experiment=
+min_trajectory_steps=
 collision_disabled=false
 memory_disabled=false
 plan_rationale_disabled=false
@@ -124,17 +163,20 @@ imu=false
 remaining=()
 while (($#)); do
     case "$1" in
+        --strategy5-experiment) strategy5_experiment=${2:?Specify an experiment from 1 to 4}; shift 2 ;;
         --no-long-term-memory) memory_disabled=true; shift ;;
         --sub-strategy) sub_strategy=${2:?Specify 1 or 2}; shift 2 ;;
         --no-plan-rationale) plan_rationale_disabled=true; shift ;;
         --disable-collision-protection) collision_disabled=true; shift ;;
+        --resume-trajectory) resume_trajectory=true; shift ;;
+        --profile-timing) profile_timing=true; shift ;;
         --server) server_profile=${2:?Specify legacy or h100}; shift 2 ;;
         --model) model_choice=${2:?Specify 27b, 35b or 122b}; shift 2 ;;
         --gpu) gpu_request=${2:?Specify auto, 0 or 1}; shift 2 ;;
         --rover) rover_id=${2:?Specify 80 or 107}; shift 2 ;;
         --imu) imu=true; shift ;;
         --no-imu) imu=false; shift ;;
-        --task|--instruction|--strategy|--duration|--wall-limit|--trajectory-steps)
+        --task|--instruction|--strategy|--duration|--wall-limit|--trajectory-steps|--min-trajectory-steps)
             remaining+=("$1" "${2:?Missing option value}"); shift 2 ;;
         *) remaining+=("$1"); shift ;;
     esac
@@ -184,18 +226,21 @@ case "$mode" in
         duration=180
         trajectory_steps=
         dry_run=false
+        show_view=true
         while (($#)); do
             case "$1" in
                 --strategy) strategy=${2:?Missing strategy}; shift 2 ;;
                 --task) task=${2:?Missing task}; shift 2 ;;
                 --duration) duration=${2:?Missing duration}; shift 2 ;;
                 --trajectory-steps) trajectory_steps=${2:?Missing trajectory steps}; shift 2 ;;
+                --min-trajectory-steps) min_trajectory_steps=${2:?Missing minimum trajectory steps}; shift 2 ;;
                 --dry-run) dry_run=true; shift ;;
+                --no-view) show_view=false; shift ;;
                 -h|--help) usage; exit ;;
                 *) usage >&2; exit 2 ;;
             esac
         done
-        case "$strategy" in 1|2|3|4) ;; *) echo 'Strategy must be 1, 2, 3 or 4' >&2; exit 2 ;; esac
+        case "$strategy" in 1|2|3|4|5) ;; *) echo 'Strategy must be 1, 2, 3, 4 or 5' >&2; exit 2 ;; esac
         configure_trajectory
         if [[ -z $task ]]; then echo '--task is required' >&2; exit 2; fi
         python3 -c 'import math,sys; n=float(sys.argv[1]); raise SystemExit(not (math.isfinite(n) and n>0))' "$duration"
@@ -213,15 +258,24 @@ case "$mode" in
         init_server_transport
         echo "Preparing rover ${rover_id}…"
         ssh "${ssh_opts[@]}" "$rover" "$check_host if [ \"\$(docker inspect ros --format '{{.State.Running}}')\" != true ]; then docker start ros; fi"
+        if ! $show_view; then
+            "${self_command[@]}" view-stop >/dev/null
+        fi
         "${self_command[@]}" deploy
         echo 'Preparing Qwen on the server…'
         server_ssh "$server" "cd '$repo' && python3 robot_sim/scripts/rover_live_model_service.py$model_service_flags"
-        "${self_command[@]}" view-stop >/dev/null 2>&1 || true
-        "${self_command[@]}" view
+        if $show_view; then
+            "${self_command[@]}" view-stop >/dev/null 2>&1 || true
+            "${self_command[@]}" view
+        fi
         flags=(--enable-motion)
         if $dry_run; then flags=(--validate-only); fi
         echo "Rover $rover_id · strategy $strategy · model $model_choice · task: $task"
-        echo "Live map: $view_url · Ctrl+C stops the run"
+        if $show_view; then
+            echo "Live map: $view_url · Ctrl+C stops the run"
+        else
+            echo "Live view disabled · Ctrl+C stops the run"
+        fi
         exec "${self_command[@]}" run --strategy "$strategy" --instruction "$task" --wall-limit "$duration" \
             ${trajectory_flags[@]+"${trajectory_flags[@]}"} "${flags[@]}"
         ;;
@@ -358,13 +412,14 @@ if [[ $mode == run ]]; then
             --waypoints) waypoints=true; strategy=1; shift ;;
             --strategy) strategy=${2:?Missing strategy}; waypoints=true; shift 2 ;;
             --trajectory-steps) trajectory_steps=${2:?Missing trajectory steps}; shift 2 ;;
+            --min-trajectory-steps) min_trajectory_steps=${2:?Missing minimum trajectory steps}; shift 2 ;;
             --validate-only) validate=true; shift ;;
             *) usage >&2; exit 2 ;;
         esac
     done
     if [[ -z $instruction ]]; then usage >&2; exit 2; fi
     if $waypoints; then
-        case "$strategy" in 1|2|3|4) ;; *) echo 'Strategy must be 1, 2, 3 or 4' >&2; exit 2 ;; esac
+        case "$strategy" in 1|2|3|4|5) ;; *) echo 'Strategy must be 1, 2, 3, 4 or 5' >&2; exit 2 ;; esac
         entry="$install_dir/robot_sim/scripts/rover_live_nav_entry.sh"
     fi
     configure_trajectory
@@ -470,6 +525,10 @@ if $validate; then extra+=(--validate-only); fi
 printf -v command '%q ' "${container[@]}" ros "$entry" --model-socket "$socket_path" \
     --output "$output" --instruction "$instruction" --wall-limit "$budget" ${extra[@]+"${extra[@]}"}
 echo "Rover logs: $output (inside container ros)"
+if $profile_timing; then
+    echo "Detailed timing: $output/timing.jsonl (inside container ros)"
+    echo "Model timing: robot_sim/.runtime/live_rover/timing/${output##*/}.jsonl (on $server)"
+fi
 run_status=0
 ssh "${ssh_opts[@]}" ${tty[@]+"${tty[@]}"} -o ExitOnForwardFailure=yes \
     -R "$socket_path:$model_target" ${forward_link[@]+"${forward_link[@]}"} "$rover" \

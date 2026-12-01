@@ -23,6 +23,11 @@ async def evaluate_mission(policy, packet):
     if is_memory and packet["event"]["kind"] == "returned":
         choice = "S" if repeated_return(packet["event"], packet["notes"]) else "K"
         return {**envelope, "choice": choice, "source": "measured_return"}
+    if is_memory and packet.get('measured_only') is True:
+        event = packet['event']
+        duplicate = any(note['plan_id'] == event['plan_id'] for note in packet['notes'])
+        return {**envelope, 'choice': 'K' if event['kind'] == 'blocked' and not duplicate else 'S',
+                'source': 'measured_event'}
     keys = ("instruction", "event", "notes") if is_memory else ("instruction", "routes", "notes", "view", "progress")
     context = json.dumps({k: packet[k] for k in keys}, ensure_ascii=False, separators=(",", ":"))
     prompt = MEMORY_PROMPT if is_memory else SUBGOAL_PROMPT

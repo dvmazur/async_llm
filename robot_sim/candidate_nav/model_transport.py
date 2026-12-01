@@ -63,7 +63,7 @@ def validate_model_response(response, observation):
 
 import time
 import weakref
-from .wire_images import WireImages
+from .wire_images import COMPRESSION, FRAME_PREFIX, REQUEST_LIMIT, WireImages, compress_request
 _POOLS=weakref.WeakKeyDictionary()
 _PENDING=weakref.WeakKeyDictionary()
 
@@ -88,29 +88,68 @@ async def request_model(observation, port, timeout=300, socket_path=None, on_upd
             pair=candidate;break
         await _close(candidate[1])
     started=time.monotonic();reused=pair is not None
+    detail = {} if observation.get('profile_timing') is True else None
     if pair is None:
         connection=(asyncio.open_connection('127.0.0.1',port,limit=5_000_000)
                     if socket_path is None else asyncio.open_unix_connection(socket_path,limit=5_000_000))
         reader,writer=await asyncio.wait_for(connection,10)
         pair=(reader,writer,WireImages())
     reader,writer,image_cache=pair;leased=True
-    async def read():
+    if detail is not None:
+        detail['connect_s'] = time.monotonic()-started
+
+    async def read(measurements=None):
+        read_started = time.monotonic() if measurements is not None else 0
         data=await asyncio.wait_for(reader.readline(),timeout)
         if not data:raise RuntimeError('Model connection closed')
-        response=json.loads(data);validate_model_response(response,observation)
+        if measurements is not None:
+            parsed_at = time.monotonic()
+            measurements.update(response_bytes=len(data), wait_response_s=parsed_at-read_started)
+        response=json.loads(data)
+        validate_model_response(response,observation)
+        if measurements is not None:
+            measurements['decode_and_validate_s'] = time.monotonic()-parsed_at
         return response
     async def release(response):
+        image_cache.compression = response.get('transport_request_compression') == COMPRESSION
         if persistent and response.get('transport_keepalive') and len(idle)<2 and not writer.is_closing():idle.append(pair)
         else:await _close(writer)
     try:
+        encode_started = time.monotonic() if detail is not None else 0
         wire=image_cache.encode({**observation,'_transport_v':2 if persistent else 1},enabled=reused)
-        writer.write((json.dumps(wire,allow_nan=False,separators=(',',':'))+'\n').encode())
-        await writer.drain();sent=time.monotonic();response=await read()
-        response['transport_timing']=dict(connection_reused=reused,send_s=sent-started,round_trip_s=time.monotonic()-started)
+        if detail is not None:
+            serialized_at = time.monotonic()
+            detail['wire_images_s'] = serialized_at-encode_started
+        data = (json.dumps(wire,allow_nan=False,separators=(',',':'))+'\n').encode()
+        raw_size = len(data)
+        if detail is not None:
+            compression_started = time.monotonic()
+            detail['serialize_s'] = compression_started-serialized_at
+        if (image_cache.compression and 32_768 <= raw_size <= REQUEST_LIMIT
+                and (observation.get('continuous_planning') or observation.get('physical'))):
+            data = await asyncio.to_thread(compress_request, data)
+        if detail is not None:
+            writing_at = time.monotonic()
+            detail.update(request_bytes=len(data), request_json_bytes=raw_size,
+                          request_compression=COMPRESSION if data.startswith(FRAME_PREFIX) else None,
+                          request_compression_s=writing_at-compression_started)
+        writer.write(data)
+        await writer.drain();sent=time.monotonic()
+        if detail is not None:
+            detail['write_drain_s'] = sent-writing_at
+        response=await read(detail)
+        received = time.monotonic()
+        response['transport_timing']=dict(connection_reused=reused,send_s=sent-started,
+            round_trip_s=received-started, reply_received_mono_s=received, reply_received_wall_s=time.time())
+        if detail is not None:
+            response['transport_timing'].update(detail)
         if response.get('message_kind')=='plan_ready':
             async def finish():
                 try:
-                    final=await read()
+                    late = {} if detail is not None else None
+                    final=await read(late)
+                    if late is not None:
+                        final['transport_timing'] = dict(late, plan_to_comment_s=time.monotonic()-received)
                     if final.get('message_kind')!='rationale_ready' or final.get('actions')!=response.get('actions'):
                         raise ValueError('Late response changed the committed plan')
                     if on_update is not None:on_update(final)

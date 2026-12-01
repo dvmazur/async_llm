@@ -3,12 +3,13 @@ import math
 from collections import deque
 from .prepared_perception import image_digest
 from . import target_vision
+from . import timing
 
 PROTOCOL = 'motion_visual_memory_v1'
 
 class MotionFrames:
-    def __init__(self):
-        self.pending = deque(maxlen=128)
+    def __init__(self, capacity=128):
+        self.pending = deque(maxlen=capacity)
         self.last = None
         self.serial = 0
         self.dropped = 0
@@ -44,18 +45,25 @@ def image64(image):
 
 class MotionObserver:
     def prepare_motion_frames(self, batch):
-        output = getattr(self, 'output', None)
-        if output is not None:
-            for meta, image in batch:
-                image.save(output / 'motion_frames' / f"{meta['frame_id']:06d}.jpg", quality=90)
-        return [dict(meta, image=image64(image), image_sha256=image_digest(image)) for meta,image in batch]
+        return prepare_motion_batch(getattr(self, 'output', None), batch)
+
+    async def encode_motion_batch(self, batch):
+        started = asyncio.get_running_loop().time()
+        if getattr(self, 'isolated_artifacts', False):
+            encoded = await asyncio.get_running_loop().run_in_executor(
+                self.artifact_writer.worker, prepare_motion_batch, self.output, batch)
+        else:
+            encoded = await asyncio.to_thread(self.prepare_motion_frames, batch)
+        timing.rover_event(self, 'encode_motion_frames', snapshot_id=batch[-1][0]['frame_id'],
+                           duration_s=asyncio.get_running_loop().time()-started, frames=len(batch))
+        return encoded
 
     async def next_motion_batch(self):
         while not self.finished.is_set():
-            batch=self.motion_frames.take()
+            batch=self.motion_frames.take(getattr(self, 'motion_batch_limit', 4))
             if batch:
                 self.motion_preparing=True
-                try:return batch,await asyncio.to_thread(self.prepare_motion_frames,batch)
+                try:return batch,await self.encode_motion_batch(batch)
                 finally:self.motion_preparing=False
             self.vision_wakeup.clear()
             if not getattr(self,'motion_inflight',False):self.vision_idle.set()
@@ -79,16 +87,18 @@ class MotionObserver:
             # Frames arriving while the GPU worked must still share a batch.
             # Prefetching one early image must not turn a backlog into one RPC
             # per frame. Keep chronology and the original four-frame cap.
-            extra=self.motion_frames.take(4-len(batch))
+            extra=self.motion_frames.take(getattr(self, 'motion_batch_limit', 4)-len(batch))
             if extra:
-                prepared.extend(await asyncio.to_thread(self.prepare_motion_frames,extra))
+                prepared.extend(await self.encode_motion_batch(extra))
                 batch.extend(extra)
             self.vision_idle.clear()
             self.motion_inflight=True
             prefetch=asyncio.create_task(self.next_motion_batch())
             self.motion_prefetch=prefetch
-            while getattr(self,'plan_request_pending',False) and not self.finished.is_set():
+            while (getattr(self,'plan_request_pending',False) or getattr(self,'plan_preparing',False)) and not self.finished.is_set():
                 await asyncio.sleep(.01)
+            if self.finished.is_set():
+                return
             try:
                 status = getattr(self, 'perception_status', None)
                 if status is not None:
@@ -100,12 +110,14 @@ class MotionObserver:
                 fields=getattr(self,'memory_packet_fields',None)
                 if fields is not None:packet.update(fields())
                 previous = getattr(self, 'motion_previous_frame', None)
-                if previous is not None:
-                    packet['previous_frame'] = self.motion_previous_encoded
                 packet['visual_state'] = getattr(self, 'motion_visual_state', {})
                 if packet.get('physical') is True:
                     packet['visual_tracking'] = target_vision.MODE
                     packet['target_reference'] = getattr(self, 'target_reference', None)
+                    if getattr(self, 'motion_frame_stride', 1) > 1:
+                        packet['continuous_planning'] = True
+                elif previous is not None:
+                    packet['previous_frame'] = self.motion_previous_encoded
                     packet.pop('previous_frame', None)
                 reply = await self.request_motion_observation(packet)
                 memory = dict(evidence=reply['evidence'], frames=[{k:v for k,v in meta.items() if k!='execution'} for meta,_ in batch],
@@ -126,7 +138,7 @@ class MotionObserver:
                     self.visual_revision_stamp=max([getattr(self,'visual_revision_stamp',0),*stamps])
                 if reply.get('events') or ('events' not in reply and reply['evidence'] != 'nothing new'):
                     self.visual_memory.append(memory)
-                self.motion_last_result = (*batch[-1], reply, packet['frames'][-1]['image_sha256'])
+                self.motion_last_result = (*batch[-1], reply, prepared[-1])
                 self.motion_processed_frame_id = batch[-1][0]['frame_id']
                 self.motion_processed_count = getattr(self, 'motion_processed_count', 0)+len(batch)
                 if status is not None:
@@ -155,3 +167,10 @@ class MotionObserver:
             await asyncio.wait_for(self.vision_idle.wait(),120)
         except asyncio.TimeoutError:
             self.log('events',dict(event='motion_vision_flush_timeout'))
+
+
+def prepare_motion_batch(output, batch):
+    if output is not None:
+        for meta, image in batch:
+            image.save(output / 'motion_frames' / f"{meta['frame_id']:06d}.jpg", quality=90)
+    return [dict(meta, image=image64(image), image_sha256=image_digest(image)) for meta, image in batch]

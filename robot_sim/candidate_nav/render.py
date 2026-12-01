@@ -43,7 +43,7 @@ def pixel(xy, p):
     return (p["offset_x"] + x * p["scale"], p["offset_y"] + (p["height"] - y) * p["scale"])
 
 
-def render_map(grid, pose, candidates=(), path=(), active=None, objects=(), size=512):
+def render_map(grid, pose, candidates=(), path=(), active=None, objects=(), size=512, *, stable=False):
     p = projection(grid, size)
     pixels = np.full((*grid.values.shape, 3), 112, dtype=np.uint8)
     pixels[(grid.values >= 0) & (grid.values <= 35)] = (239, 240, 233)
@@ -57,7 +57,8 @@ def render_map(grid, pose, candidates=(), path=(), active=None, objects=(), size
     image = Image.new("RGB", (size, size), (20, 28, 39))
     image.paste(base, (round(p["offset_x"]), round(p["offset_y"])))
     draw = ImageDraw.Draw(image)
-    draw.text((12, 7), f"ONLINE SLAM | v{grid.version} | {grid.frame}", font=font(15), fill="white")
+    title = f"SLAM | {grid.frame}" if stable else f"ONLINE SLAM | v{grid.version} | {grid.frame}"
+    draw.text((12, 7), title, font=font(15), fill="white")
     if len(path) > 1:
         draw.line([pixel(xy, p) for xy in path], fill=(70, 163, 232), width=2)
     for obj in objects:
@@ -71,14 +72,15 @@ def render_map(grid, pose, candidates=(), path=(), active=None, objects=(), size
         x, y = pixel((active.x, active.y), p)
         draw.ellipse((x - 11, y - 11, x + 11, y + 11), outline=(255, 218, 64), width=3)
         draw.text((x + 12, y - 14), "WAYPOINT", font=font(11), fill=(255, 218, 64))
-    x, y = pixel(pose[:2], p)
-    angle = pose[2] - p.get("yaw", 0)
-    points = [
-        (x + 12 * math.cos(angle), y - 12 * math.sin(angle)),
-        (x + 8 * math.cos(angle + 2.5), y - 8 * math.sin(angle + 2.5)),
-        (x + 8 * math.cos(angle - 2.5), y - 8 * math.sin(angle - 2.5)),
-    ]
-    draw.polygon(points, fill=(0, 219, 231), outline="black")
+    if pose is not None:
+        x, y = pixel(pose[:2], p)
+        angle = pose[2] - p.get("yaw", 0)
+        points = [
+            (x + 12 * math.cos(angle), y - 12 * math.sin(angle)),
+            (x + 8 * math.cos(angle + 2.5), y - 8 * math.sin(angle + 2.5)),
+            (x + 8 * math.cos(angle - 2.5), y - 8 * math.sin(angle - 2.5)),
+        ]
+        draw.polygon(points, fill=(0, 219, 231), outline="black")
     draw.text(
         (12, size - 17), "gray unknown | white free | black occupied", font=font(11), fill="white"
     )

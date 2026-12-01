@@ -17,7 +17,7 @@ contain no hidden target or prescribed exploration strategy.
 """
 
 
-def accumulated_view(grid, pose, path, local_grid, now, size=512):
+def accumulated_view(grid, pose, path, local_grid, now, size=512, *, stable=False):
     """Render the entire available SLAM extent; never substitute a local scan."""
     import numpy as np
     from PIL import ImageDraw
@@ -29,10 +29,12 @@ def accumulated_view(grid, pose, path, local_grid, now, size=512):
                       'frame': grid.frame, 'local_frame': local_grid.frame}
     if not grid.values.size or not math.isfinite(grid.resolution) or grid.resolution <= 0:
         return None, {'available': False, 'reason': 'invalid_slam_geometry'}
-    image, projection = render_map(grid, pose, path=path, size=size)
+    image, projection = (render_map(grid, None, size=size, stable=True) if stable
+                         else render_map(grid, pose, path=path, size=size))
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, size, 32), fill=(20,28,39))
-    draw.text((12,7), f'ACCUMULATED SLAM | v{grid.version}', font=font(15), fill='white')
+    title = 'ACCUMULATED SLAM' if stable else f'ACCUMULATED SLAM | v{grid.version}'
+    draw.text((12,7), title, font=font(15), fill='white')
     height, width = local_grid.values.shape
     c,s = math.cos(local_grid.yaw),math.sin(local_grid.yaw)
     corners = [(local_grid.origin[0]+c*x-s*y,local_grid.origin[1]+s*x+c*y)
@@ -40,7 +42,8 @@ def accumulated_view(grid, pose, path, local_grid, now, size=512):
                            (width*local_grid.resolution,height*local_grid.resolution),
                            (0,height*local_grid.resolution))]
     outline = [pixel(xy,projection) for xy in corners]
-    draw.line(outline+[outline[0]], fill=(255,218,64), width=2)
+    if not stable:
+        draw.line(outline+[outline[0]], fill=(255,218,64), width=2)
     age = now-grid.stamp
     return image, {
         'available': True, 'source': 'slam_toolbox /map', 'scope': 'SLAM session; may predate this run',
@@ -48,6 +51,7 @@ def accumulated_view(grid, pose, path, local_grid, now, size=512):
         'age_s': round(age,3), 'recent_update': -.15 <= age < 5,
         'per_cell_age': 'not supplied by SLAM; old free cells are not current clearance',
         'frame': grid.frame, 'projection': projection,
+        'overlays_in_image': not stable,
         'metres_per_image_pixel': round(grid.resolution/projection['scale'],5),
         'extent_m': [grid.values.shape[1]*grid.resolution, grid.values.shape[0]*grid.resolution],
         'known_cells': int(np.count_nonzero(grid.values>=0)),

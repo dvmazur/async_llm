@@ -10,12 +10,15 @@ def image_digest(image):
     return hashlib.sha256(image.convert('RGB').tobytes()).hexdigest()
 
 
+def pose_delta(before, after):
+    return math.dist(before[:2], after[:2]), abs(math.remainder(before[2]-after[2], math.tau))
+
+
 def prepared_pose_matches(frame, pose, now):
     if pose is None or not 0 <= now-frame['stamp'] <= 8:
         return False
-    old = frame['pose']
-    yaw = math.atan2(math.sin(old[2]-pose[2]), math.cos(old[2]-pose[2]))
-    return math.dist(old[:2], pose[:2]) <= .03 and abs(yaw) <= .08
+    distance, yaw = pose_delta(frame['pose'], pose)
+    return distance <= .03 and yaw <= .08
 
 
 def state_usable(state, split=False):

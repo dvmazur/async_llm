@@ -133,15 +133,17 @@ async def inspect_current_frames(policy, packet, frames, state, started, decode_
     def prompt(text):
         return policy.encode('<|im_start|>user\n'+text+'<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n')
 
-    has_target = await task_has_target(policy, packet['instruction'], prompt)
     reports, events, meta, prefill = [], [], [], []
+    continuous = packet.get('continuous_planning') is True
+    options = {'compact': True} if continuous else {}
+    has_target = await task_has_target(policy, packet['instruction'], prompt, **({'precision': True} if continuous else {}))
     for frame in frames:
         scope = frame.get('memory_scope') or {}
         info = {key: frame[key] for key in ('frame_id', 'stamp', 'pose', 'plan_id')}
         info.update(map_session_id=scope.get('map_session_id'), anchor_epoch=scope.get('anchor_epoch'),
                     tracking_valid=scope.get('tracking_valid'))
         report, metrics = await inspect_frame(policy, decode_image(frame['image']), packet['instruction'],
-                                              state, has_target)
+                                              state, has_target, **options)
         prefill.append(metrics)
         before = target_vision.describe(state)
         target_vision.apply_report(state, report, info)

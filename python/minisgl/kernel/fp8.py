@@ -4,11 +4,15 @@ Only quantized projections use this module. No GDN, normalization, attention,
 cache, scheduler or synchronization changes. Weight scales multiply FP8 values.
 """
 import os
+from contextvars import ContextVar
 import torch
 import triton
 import triton.language as tl
 
 from .fp8_format import emulate_fp8, e4m3fn_decode, e4m3fn_encode_finite_sat
+
+
+wide_prefill_tile = ContextVar("fp8_wide_prefill_tile", default=False)
 
 
 def validate_weight(weight, scales, *, expected_shape=None):
@@ -113,6 +117,9 @@ def block_fp8_linear(x, weight, scales, bias=None):
             # N for large native prefills; decode and emulation keep their tile.
             bn = (128 if not emulated and inputs.shape[0] >= 256 and
                   os.environ.get('MINISGL_FP8_TILING', 'reference') == 'h100_exact' else 64)
+            if (not emulated and inputs.shape[0] >= 768 and wide_prefill_tile.get()
+                    and torch.cuda.get_device_capability(x.device) == (9, 0)):
+                bn = 256
             _block_gemm[(triton.cdiv(inputs.shape[0], bm), triton.cdiv(n, bn))](
                 inputs.view(torch.uint8) if emulated else inputs,
                 weight.view(torch.uint8) if emulated else weight,

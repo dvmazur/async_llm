@@ -29,7 +29,11 @@ def _arc(angles):
     return wrap(angles[(cut + 1) % len(angles)] + half), half
 
 
-def _ray(sighting):
+def _ray(sighting, calibration=None):
+    if calibration:
+        from .strategy5_experiments import calibrated_ray
+
+        return calibrated_ray(sighting, calibration)
     x0, _, x1, _ = sighting['bbox_pct']
     # Include horizontal box width, pixel/report error and unknown lens yaw.
     angles = [math.atan((1 - x / 50) * math.tan(fov))
@@ -79,7 +83,8 @@ def _region(rays):
 
 
 class TargetEstimate:
-    def __init__(self, rays, status):
+    def __init__(self, rays, status, calibrated=False):
+        self.calibrated = calibrated
         self.origin, self.low, self.high, self.clipped = rays[-1]
         self.region = _region(rays)
         self.visible = status == 'visible'
@@ -116,10 +121,11 @@ class TargetEstimate:
                     uncertainty_deg=round(math.degrees(half), 1),
                     camera_report='seen' if self.visible else 'historical',
                     position_region_xy=[[round(v, 3) for v in p] for p in self.region],
-                    source='uncalibrated_front_camera_bearing_prior')
+                    source=('calibrated_front_camera' if self.calibrated else
+                            'uncalibrated_front_camera_bearing_prior'))
 
 
-def estimate(state, observation):
+def estimate(state, observation, calibration=None):
     scope = observation.get('memory_context') or {}
     anchor = _anchor(scope)
     if not anchor or not scope.get('tracking_valid'):
@@ -138,10 +144,31 @@ def estimate(state, observation):
         return None
     paired = samples[max(samples)]
     status = target['status'] if paired is latest else 'uncertain'
-    result = TargetEstimate([_ray(samples[t]) for t in sorted(samples)], status)
+    result = TargetEstimate([_ray(samples[t], calibration) for t in sorted(samples)], status, bool(calibration))
     if not result.region and math.dist(paired['pose'][:2], observation['pose'][:2]) > .65:
         return None
     return result
+
+
+def last_paired_view(state, observation):
+    """A recent measured camera viewpoint in the current map, without range."""
+    reference = _anchor(observation.get('memory_context') or {})
+    target = state.get('target', {})
+    if (not reference or not (target.get('last_seen') and target['status'] in ('not_visible', 'uncertain'))):
+        return None
+    latest = target['last_seen']
+    # A newer sighting from another tracking epoch cannot inherit stale geometry.
+    if _anchor(latest) not in (None, reference):
+        return None
+    paired = [s for s in [*state.get('sightings', []), latest]
+              if _anchor(s) == reference and s.get('pose') and s.get('tracking_valid') is True
+              and 0 <= observation['sim_time'] - s['stamp'] <= 120]
+    if not paired:
+        return None
+    view = max(paired, key=lambda s: s['stamp'])
+    _, low, high, _ = _ray(view)
+    return dict(viewpoint_xy=view['pose'][:2], view_yaw_deg=round(math.degrees(wrap((low+high)/2)), 1),
+                frame_id=view['frame_id'], age_s=round(observation['sim_time']-view['stamp'], 1))
 
 
 class TrajectoryPreference:
@@ -156,11 +183,11 @@ class TrajectoryPreference:
         if half >= math.pi / 2:
             return
         nearest = max(0., abs(center) - half)
-        if target.visible and target.clipped:
-            # Recent image evidence gives a preferred direction within the broad
-            # edge sector. Near a blocked forward corridor, leave detours to Qwen.
-            forward = next((row['known_forward_m'] for row in options
-                            if not row['turn_actions']), 0.)
+        if target.visible and (target.clipped or (observation.get('continuous_planning')
+                                                  and abs(center) >= math.radians(20))):
+            # Give a bounded alignment preference even when an off-centre box
+            # is fully inside the image and still lacks a reliable depth.
+            forward = next((row['known_forward_m'] for row in options if not row['turn_actions']), 0.)
             if forward < .10:
                 return
             aim = center
