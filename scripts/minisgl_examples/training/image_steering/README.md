@@ -25,6 +25,11 @@ Each completed pair produces `k_<position>/<sample-id>.json` with both token
 streams, correction events, the multimodal trace, targets and log probabilities.
 A run with an explicit `--k-steps` writes directly into its output directory.
 
+## Fixed50 evaluation
+
+The [fixed50 evaluator](fixed50/README.md) compares Qwen3.5-2B and 4B baselines
+and fine-tuned checkpoints on the same 50 held-out tasks at all seven steering positions.
+
 ## Single-trajectory example
 
 The four-block evaluator records thinker and writer targets with the suffix probe and image correction protocol from `async_inputs` (8f5c613). Pass the pinned `sharded_vqa.parquet` from [MrDarkTesla/sharded_vqa](https://huggingface.co/datasets/MrDarkTesla/sharded_vqa). From the repository root:

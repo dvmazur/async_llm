@@ -32,7 +32,7 @@ REMINDER = ' ... [SYSTEM: additional user input detected; recheck the updated im
 PROTOCOL = 'four_blocks_image_replace_suffix_probe_v2'
 
 
-def arguments(*, default_k_steps=64):
+def arguments(argv=None, *, default_k_steps=64):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--dataset', type=Path, required=True)
     p.add_argument('--model-name', default='Qwen/Qwen3.8-27B')
@@ -58,7 +58,7 @@ def arguments(*, default_k_steps=64):
     p.add_argument('--max-image-pixels', type=int, default=1048576)
     p.add_argument('--distributed-port', type=int, default=2371)
     p.add_argument('--prepare-only', action='store_true', help='CPU processor/parity checks only')
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if a.budget <= 0 or a.probe_period <= 0 or (a.k_steps is not None and not -1 <= a.k_steps < a.budget):
         p.error('Require budget>0, probe-period>0 and -1 <= k-steps < budget')
     if a.temperature < 0 or not 0 < a.top_p <= 1 or a.top_k < 0:

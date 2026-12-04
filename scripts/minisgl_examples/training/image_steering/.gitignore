@@ -1,6 +1,7 @@
 # Raw datasets belong in the HF cache; runtime artifacts belong in training_runs/.
 *.parquet
 *.arrow
+!fixed50/fixed_subset_50.json
 assets/before.*
 assets/after.*
 assets/provenance.json

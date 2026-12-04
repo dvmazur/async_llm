@@ -13,6 +13,7 @@ dependencies = ["minisgl"]
 [project.optional-dependencies]
 notebooks = ["ipykernel", "ipywidgets", "jupyterlab"]
 image-steering = ["huggingface_hub", "pyarrow"]
+fixed50 = ["huggingface_hub", "pyarrow", "math-verify==0.8.0", "antlr4-python3-runtime==4.13.2"]
 
 [project.scripts]
 async-thoughts = "minisgl_examples.demos.async_thoughts.__main__:main"
@@ -27,6 +28,7 @@ include = ["minisgl_examples*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.md", "*.ipynb", "*.sh"]
+"minisgl_examples.training.image_steering.fixed50" = ["fixed_subset_50.json"]
 
 [tool.uv.sources]
 minisgl = {path = "..", editable = true}
