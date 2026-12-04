@@ -368,23 +368,26 @@ class GDNReplay:
                 forest = (root,) if root else ()
                 blocks[update.block] = (count, forest, tail)
                 if scan:
-                    copied += sum(
-                        len(versions[live[block]]) for block, length in update.refs if length
+                    refs = [(block, length) for block, length in update.refs if length]
+                    extended = int(
+                        bool(refs)
+                        and refs[0][0] == update.block
+                        and refs[0][1] == len(versions[live[update.block]])
                     )
+                    copies = [
+                        source for block, _ in refs[extended:] for source in versions[live[block]]
+                    ]
+                    copied += len(copies)
                     if copied > COPY_LIMIT * n:
                         raise NotImplementedError(
                             f"Triton GDN replay would rescan {copied} copied history tokens "
                             f"for {n} tokens; use gdn_read_backend='torch' for this trace"
                         )
-                    versions.append(
-                        [
-                            source
-                            for block, length in update.refs
-                            if length
-                            for source in versions[live[block]]
-                        ]
-                    )
-                    live[update.block] = len(versions) - 1
+                    if extended:
+                        versions[live[update.block]].extend(copies)
+                    else:
+                        versions.append(copies)
+                        live[update.block] = len(versions) - 1
                 update_index += 1
             kinds = {token.kind for _, token in rows}
             if len(kinds) != 1 or not kinds <= {"prefill", "decode"}:
