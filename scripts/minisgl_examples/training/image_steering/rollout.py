@@ -32,12 +32,12 @@ REMINDER = ' ... [SYSTEM: additional user input detected; recheck the updated im
 PROTOCOL = 'four_blocks_image_replace_suffix_probe_v2'
 
 
-def arguments():
+def arguments(*, default_k_steps=64):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--dataset', type=Path, required=True)
     p.add_argument('--model-name', default='Qwen/Qwen3.8-27B')
     p.add_argument('--output', type=Path, required=True)
-    p.add_argument('--k-steps', type=int, default=64, help='Thinker tokens before replacement; 0=corrected from start, -1=never')
+    p.add_argument('--k-steps', type=int, default=default_k_steps, help='Thinker tokens before replacement; 0=corrected from start, -1=never')
     p.add_argument('--budget', type=int, default=16384, help='Generated-token cap per stream (injected text excluded)')
     p.add_argument('--start', type=int, default=0)
     p.add_argument('--end', type=int)
@@ -59,7 +59,7 @@ def arguments():
     p.add_argument('--distributed-port', type=int, default=2371)
     p.add_argument('--prepare-only', action='store_true', help='CPU processor/parity checks only')
     a = p.parse_args()
-    if a.budget <= 0 or a.probe_period <= 0 or a.k_steps < -1 or a.k_steps >= a.budget:
+    if a.budget <= 0 or a.probe_period <= 0 or (a.k_steps is not None and not -1 <= a.k_steps < a.budget):
         p.error('Require budget>0, probe-period>0 and -1 <= k-steps < budget')
     if a.temperature < 0 or not 0 < a.top_p <= 1 or a.top_k < 0:
         p.error('Invalid sampling parameters')
@@ -314,7 +314,7 @@ async def generate(llm, tokenizer, inputs, pair, a, samples=None):
 
 
 
-async def run(a):
+def sample_ids(a):
     import pyarrow.parquet as pq
     if hashlib.sha256(a.dataset.read_bytes()).hexdigest() != DATASET_SHA256:
         raise ValueError("Expected the pinned diverse_corrections_v3 Parquet")
@@ -322,13 +322,31 @@ async def run(a):
     end = len(indices) if a.end is None else a.end
     if not 0 <= a.start < end <= len(indices):
         raise ValueError("Invalid sample range")
+    return indices
+
+
+async def run(a):
+    indices = sample_ids(a)
     a.output.mkdir(parents=True, exist_ok=False)
+    end = len(indices) if a.end is None else a.end
+    await run_jobs(a, indices, ((idx, a.k_steps, a.output) for idx in range(a.start, end)))
+
+
+async def run_jobs(a, indices, jobs):
+    """Collect independent (row index, correction position, output directory) jobs on one GPU."""
+    import pyarrow.parquet as pq
+
     processor = AutoProcessor.from_pretrained(a.model_name)
     llm = None
+    previous_idx = None
     try:
-        for idx in range(a.start, end):
-            row, = pq.read_table(a.dataset, filters=[("id", "=", indices[idx])]).to_pylist()
-            pair = prepare_pair(processor, row, a)
+        for idx, k, output in jobs:
+            a = argparse.Namespace(**(vars(a) | {"k_steps": k, "output": output}))
+            print(f"row={idx} id={indices[idx]} k={k} output={output}", flush=True)
+            if idx != previous_idx:
+                row, = pq.read_table(a.dataset, filters=[("id", "=", indices[idx])]).to_pylist()
+                pair = prepare_pair(processor, row, a)
+                previous_idx = idx
             if a.prepare_only:
                 continue
             prompt_length = len(encode(row["inputs"]["text_shard_1"], processor.tokenizer))

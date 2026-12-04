@@ -1,5 +1,32 @@
 # Image steering
 
+## Qwen3.5-27B trace collection
+
+The [launcher](../../../collect_sharded_vqa_27b.sh) pins the teacher and dataset.
+The [collector](collect.py) assigns one model replica to each selected GPU on a
+single node. It distributes all 513 sharded VQA tasks at seven steering positions
+(0, 16, 32, 64, 128, 256 and 512 generated thinker tokens). At zero the model
+sees the corrected image from the start. For later positions, see the image
+replacement and recording logic in [rollout.py](rollout.py).
+
+For a one-task smoke test on a B300, run from the repository root with the
+project environment installed:
+
+```bash
+bash scripts/collect_sharded_vqa_27b.sh training_runs/qwen35_smoke \
+    --start 33 --end 34 --k-steps 64 --budget 128 --kv-tokens 640
+```
+
+The legacy `--kv-tokens` argument counts KV **pages**. For a capacity of
+40,960 tokens use 640 pages on B300 and 40,960 on H100. For the full sweep,
+select the allocated GPUs with `CUDA_VISIBLE_DEVICES`, keep the page setting,
+use a fresh output directory and omit the range, position and budget overrides.
+Each completed pair produces `k_<position>/<sample-id>.json` with both token
+streams, correction events, the multimodal trace, targets and log probabilities.
+A run with an explicit `--k-steps` writes directly into its output directory.
+
+## Single-trajectory example
+
 The four-block evaluator records thinker and writer targets with the suffix probe and image correction protocol from `async_inputs` (8f5c613). Pass the pinned `sharded_vqa.parquet` from [MrDarkTesla/sharded_vqa](https://huggingface.co/datasets/MrDarkTesla/sharded_vqa). From the repository root:
 
 ```bash
