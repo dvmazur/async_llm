@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -164,20 +165,34 @@ LAUNCH_SM90: dict[str, tuple[str, int, int]] = {
 }
 
 
+SPLIT = frozenset({"prepare", "read_query", "columns_backward"})
+DOTS = SPLIT | {"states", "read", "read_state", "states_backward"}
+DOT_PRECISIONS = frozenset({"ieee", "tf32x3", "tf32", "bf16x6", "bf16x3", "bf16"})
+
+
 def _launch_table(device: torch.device) -> dict[str, tuple[str, int, int]]:
     return LAUNCH_SM90 if torch.cuda.get_device_capability(device) == (9, 0) else LAUNCH
 
 
-def _launch(name: str, device: torch.device) -> dict[str, Any]:
+def _launch(
+    name: str, device: torch.device, dots: Mapping[str, str] | None = None
+) -> dict[str, Any]:
     precision, warps, stages = _launch_table(device)[name]
+    fast = dots.get(name, precision) if dots else precision
     if torch.cuda.get_device_capability(device) < (8, 0):
-        precision, stages = "ieee", 1
-    return {"PRECISION": precision, "num_warps": warps, "num_stages": stages}
+        precision, fast, stages = "ieee", "ieee", 1
+    if name in SPLIT:
+        return {"PRECISION": precision, "FAST": fast, "num_warps": warps, "num_stages": stages}
+    return {"PRECISION": fast, "num_warps": warps, "num_stages": stages}
 
 
 @tr.jit
 def _mm(a, b, PRECISION: tl.constexpr):
-    return tl.dot(a, b, input_precision=PRECISION)
+    if PRECISION == "bf16":
+        product = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
+    else:
+        product = tl.dot(a, b, input_precision=PRECISION)
+    return product
 
 
 @tr.jit
@@ -261,6 +276,7 @@ def _chunk_prepare(
     BK: tl.constexpr,
     BV: tl.constexpr,
     PRECISION: tl.constexpr,
+    FAST: tl.constexpr,
 ):
     chunk = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -278,9 +294,9 @@ def _chunk_prepare(
         a = tl.where(t[:, None] == index, row[None, :], a)
     a += tl.where(t[:, None] == t[None, :], 1.0, 0.0)
     tl.store(T + ((chunk * H + head) * BT + t[:, None]) * BT + t[None, :], a)
-    w = _mm(a, (beta * prefix)[:, None] * key, PRECISION)
+    w = _mm(a, (beta * prefix)[:, None] * key, FAST)
     tl.store(W + (slot[:, None] * H + head) * BK + tl.arange(0, BK)[None, :], w)
-    u = _mm(a, beta[:, None] * _rows(Value, slot, head, H, DV, BV), PRECISION)
+    u = _mm(a, beta[:, None] * _rows(Value, slot, head, H, DV, BV), FAST)
     tl.store(U + (slot[:, None] * H + head) * DV + v[None, :], u, v[None, :] < DV)
 
 
@@ -453,6 +469,7 @@ def _chunk_read_query(
     BC: tl.constexpr,
     BQ: tl.constexpr,
     PRECISION: tl.constexpr,
+    FAST: tl.constexpr,
 ):
     target = tl.program_id(0)
     head = tl.program_id(1).to(tl.int64)
@@ -481,7 +498,7 @@ def _chunk_read_query(
             )
             state = tl.load(_tile(State, chunk, head, c, H, DW, BK), columns, other=0.0)
             new = tl.load(New + (slot[:, None] * H + head) * DW + c[None, :], columns, other=0.0)
-            grad_query += _mm(grad, tl.trans(state.to(tl.float32)), PRECISION)
+            grad_query += _mm(grad, tl.trans(state.to(tl.float32)), FAST)
             grad_score += _mm(grad, tl.trans(new.to(tl.float32)), PRECISION)
         score = tl.load(
             Scores + (read[:, None] * H + head) * BT + t[None, :], valid[:, None], other=0.0
@@ -493,8 +510,8 @@ def _chunk_read_query(
         grad_decay += tl.dot(selector, grad_score * score, input_precision="ieee")
         grad_query *= top[:, None]
         weight = decay * grad_score
-        grad_query += _mm(weight, key, PRECISION)
-        grad_key += _mm(tl.trans(weight), query, PRECISION)
+        grad_query += _mm(weight, key, FAST)
+        grad_key += _mm(tl.trans(weight), query, FAST)
         tl.store(DQuery + (read[:, None] * H + head) * BK + k[None, :], grad_query, valid[:, None])
     pointer = DKey + (slot[:, None] * H + head) * BK + k[None, :]
     tl.store(pointer, tl.load(pointer) + grad_key)
@@ -567,6 +584,7 @@ def _chunk_columns_backward(
     BC: tl.constexpr,
     TRANSPOSE: tl.constexpr,
     PRECISION: tl.constexpr,
+    FAST: tl.constexpr,
 ):
     chunk = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -589,10 +607,10 @@ def _chunk_columns_backward(
         new = new.to(tl.float32)
         grad_new = tl.load(DNew + (slot[:, None] * H + head) * DW + c[None, :], columns, other=0.0)
         if TRANSPOSE:
-            grad_w -= _mm(state, tl.trans(grad_new), PRECISION)
+            grad_w -= _mm(state, tl.trans(grad_new), FAST)
             grad_tail += _mm(grad_state, tl.trans(new), PRECISION)
         else:
-            grad_w -= _mm(grad_new, tl.trans(state), PRECISION)
+            grad_w -= _mm(grad_new, tl.trans(state), FAST)
             grad_tail += _mm(new, tl.trans(grad_state), PRECISION)
         grad_last += tl.sum(state * grad_state, 1)
     if TRANSPOSE:
@@ -733,6 +751,7 @@ def chunk_scan(
     bounds: torch.Tensor,
     full: torch.Tensor,
     tape: torch.dtype = torch.float32,
+    dots: Mapping[str, str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _check(prefix, decay)
     _check_tape(key, w, u)
@@ -742,6 +761,8 @@ def chunk_scan(
     chunks, columns = slots // CHUNK, width + dv
     state = key.new_empty(chunks, heads, width, columns, dtype=tape)
     new = key.new_empty(slots, heads, columns, dtype=tape)
+    if any(x.dtype != torch.float32 for x in (key, w, u)):
+        dots = None
     with torch.cuda.device(key.device):
         _chunk_states[(len(bounds) - 1, heads, tr.cdiv(columns, COLUMNS))](
             key,
@@ -759,7 +780,7 @@ def chunk_scan(
             CHUNK,
             width,
             COLUMNS,
-            **_launch("states", key.device),
+            **_launch("states", key.device, dots),
         )
     return state, new
 
@@ -772,7 +793,7 @@ def chunk_states(
     bounds: torch.Tensor,
     segments: torch.Tensor,
     full: torch.Tensor,
-    tape: torch.dtype = torch.float32,
+    dots: Mapping[str, str] | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -783,7 +804,7 @@ def chunk_states(
     chunks = slots // CHUNK
     prefix, decay = chunk_decay(alpha, segments)
     w, u = torch.empty_like(key), torch.empty_like(value)
-    inverse = key.new_empty(chunks, heads, CHUNK, CHUNK, dtype=tape)
+    inverse = key.new_empty(chunks, heads, CHUNK, CHUNK)
     with torch.cuda.device(key.device):
         _chunk_prepare[(chunks, heads)](
             key,
@@ -799,9 +820,9 @@ def chunk_states(
             CHUNK,
             width,
             tr.next_power_of_2(max(dv, 16)),
-            **_launch("prepare", key.device),
+            **_launch("prepare", key.device, dots),
         )
-    state, new = chunk_scan(key, prefix, decay, w, u, bounds, full)
+    state, new = chunk_scan(key, prefix, decay, w, u, bounds, full, dots=dots)
     return prefix, decay, w, u, inverse, state, new
 
 
@@ -814,12 +835,14 @@ def chunk_read(
     decay: torch.Tensor,
     state: torch.Tensor,
     new: torch.Tensor,
+    dots: Mapping[str, str] | None = None,
 ) -> torch.Tensor:
     _check(query, key, prefix, decay, state, new)
     _check_index(positions, tiles)
     reads, heads, width = query.shape
     output = query.new_empty(reads, heads, state.shape[-1])
-    _read(query, positions, tiles, key, prefix, decay, state, new, output, query.new_empty(0))
+    empty = query.new_empty(0)
+    _read(query, positions, tiles, key, prefix, decay, state, new, output, empty, dots)
     return output
 
 
@@ -832,13 +855,15 @@ def chunk_scores(
     decay: torch.Tensor,
     state: torch.Tensor,
     new: torch.Tensor,
+    dots: Mapping[str, str] | None = None,
 ) -> torch.Tensor:
     _check(prefix, decay)
     _check_tape(query, key, state, new)
     _check_index(positions, tiles)
     reads, heads, _ = query.shape
     scores = prefix.new_empty(reads, heads, CHUNK)
-    _read(query, positions, tiles, key, prefix, decay, state, new, prefix.new_empty(0), scores)
+    empty = prefix.new_empty(0)
+    _read(query, positions, tiles, key, prefix, decay, state, new, empty, scores, dots)
     return scores
 
 
@@ -853,6 +878,7 @@ def _read(
     new: torch.Tensor,
     output: torch.Tensor,
     scores: torch.Tensor,
+    dots: Mapping[str, str] | None,
 ) -> None:
     heads, width = query.shape[1:]
     with torch.cuda.device(query.device):
@@ -875,7 +901,7 @@ def _read(
             QUERIES,
             scores.numel() > 0,
             output.numel() > 0,
-            **_launch("read", query.device),
+            **_launch("read", query.device, dots),
         )
 
 
@@ -893,6 +919,7 @@ def chunk_read_backward(
     state: torch.Tensor,
     new: torch.Tensor,
     grads: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    dots: Mapping[str, str] | None = None,
 ) -> torch.Tensor:
     _check(grad, prefix, decay, *grads)
     _check_tape(query, scores, key, state, new)
@@ -920,7 +947,7 @@ def chunk_read_backward(
             width,
             COLUMNS,
             QUERIES,
-            **_launch("read_state", query.device),
+            **_launch("read_state", query.device, dots),
         )
         _chunk_read_query[(len(targets), heads)](
             query,
@@ -945,7 +972,7 @@ def chunk_read_backward(
             width,
             COLUMNS,
             QUERIES,
-            **_launch("read_query", query.device),
+            **_launch("read_query", query.device, dots),
         )
     return grad_query
 
@@ -964,6 +991,7 @@ def chunk_states_backward(
     segments: torch.Tensor,
     full: torch.Tensor,
     grads: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    dots: Mapping[str, str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _check(beta, prefix, decay, *grads)
     _check_tape(key, value, w, inverse, state, new)
@@ -989,7 +1017,7 @@ def chunk_states_backward(
             CHUNK,
             width,
             COLUMNS,
-            **_launch("states_backward", key.device),
+            **_launch("states_backward", key.device, dots),
         )
         _chunk_columns_backward[(slots // CHUNK, heads)](
             key,
@@ -1009,7 +1037,7 @@ def chunk_states_backward(
             width,
             COLUMNS,
             TRANSPOSE=torch.cuda.get_device_capability(key.device)[0] == 10 and width > CHUNK,
-            **_launch("columns_backward", key.device),
+            **_launch("columns_backward", key.device, dots),
         )
         _chunk_prepare_backward[(slots // CHUNK, heads)](
             key,

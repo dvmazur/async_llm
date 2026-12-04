@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -107,6 +107,7 @@ class GDNReplay:
     homes: tuple = ()
     versions: tuple = ()
     tape_dtype: torch.dtype = torch.float32
+    dot_precision: dict[str, str] = field(default_factory=dict)
 
     @cached_property
     @torch.inference_mode(False)
@@ -308,6 +309,7 @@ class GDNReplay:
         read_mode: str = "expanded",
         cache_reused: bool = True,
         read_backend: str = "torch",
+        tape_dtype: torch.dtype = torch.float32,
     ) -> GDNReplay:
         """Compile shared snapshot summaries and original convolution windows."""
         if read_backend not in {"torch", "triton"}:
@@ -464,6 +466,7 @@ class GDNReplay:
             tuple(views[row] for row in order) if scan else (),
             tuple(homes[row] for row in order) if scan else (),
             tuple(map(tuple, versions)),
+            tape_dtype,
         )
 
 
@@ -783,6 +786,7 @@ class _Chunk(torch.autograd.Function):
         plan: ChunkPlan,
         save: bool,
         tape: torch.dtype,
+        dots: dict[str, str],
     ) -> torch.Tensor:
         from .gdn_kernel import chunk_read, chunk_states
 
@@ -802,13 +806,13 @@ class _Chunk(torch.autograd.Function):
         key, value, beta = (_slots(x, plan.sources) for x in (key, value, beta))
         alpha = torch.cat((alpha, alpha.new_ones(1, heads)))[plan.sources].contiguous()
         prefix, decay, w, u, inverse, state, new = chunk_states(
-            key, value, alpha, beta, plan.bounds, plan.segments, plan.full, tape
+            key, value, alpha, beta, plan.bounds, plan.segments, plan.full, dots
         )
         queries = []
         for level in plan.levels:
             queries.append(r[level.rows].contiguous())
             out = chunk_read(
-                queries[-1], level.positions, level.tiles, key, prefix, decay, state, new
+                queries[-1], level.positions, level.tiles, key, prefix, decay, state, new, dots
             )
             output.index_add_(0, level.rows, out[..., width:])
             r.index_copy_(0, level.rows, out[..., :width])
@@ -821,14 +825,14 @@ class _Chunk(torch.autograd.Function):
             ctx.save_for_backward(
                 *units, *scales, *leaf, value, beta, alpha, w, u, inverse, *queries
             )
-            ctx.plan, ctx.dk, ctx.width, ctx.tape = plan, dk, width, tape
+            ctx.plan, ctx.dk, ctx.width, ctx.tape, ctx.dots = plan, dk, width, tape, dots
         return output
 
     @staticmethod
     def backward(
         ctx: Any, grad_output: torch.Tensor
     ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None
     ]:
         if torch.is_grad_enabled():
             raise RuntimeError("GDN replay supports first-order gradients only")
@@ -839,7 +843,7 @@ class _Chunk(torch.autograd.Function):
     def _backward(
         ctx: Any, grad_output: torch.Tensor
     ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None
     ]:
         from .gdn_kernel import (
             chunk_decay,
@@ -850,13 +854,13 @@ class _Chunk(torch.autograd.Function):
         )
 
         plan: ChunkPlan = ctx.plan
-        dk, width = ctx.dk, ctx.width
+        dk, width, dots = ctx.dk, ctx.width, ctx.dots
         unit_query, unit_key, query_scale, key_scale, *saved = ctx.saved_tensors
         leaf = saved[:5] if len(plan.leaves) else []
         value, beta, alpha, w, u, inverse, *queries = saved[len(leaf) :]
         key = _slots(F.pad(unit_key, (0, width - dk)), plan.sources)
         prefix, decay = chunk_decay(alpha, plan.segments)
-        state, new = chunk_scan(key, prefix, decay, w, u, plan.bounds, plan.full, ctx.tape)
+        state, new = chunk_scan(key, prefix, decay, w, u, plan.bounds, plan.full, ctx.tape, dots)
         if plan.levels:
             r = F.pad(unit_query.float(), (0, width - dk)) * dk**-0.5
             if leaf:
@@ -876,7 +880,7 @@ class _Chunk(torch.autograd.Function):
                 chunk_read_backward(
                     query,
                     chunk_scores(
-                        query, level.positions, level.tiles, key, prefix, decay, state, new
+                        query, level.positions, level.tiles, key, prefix, decay, state, new, dots
                     ),
                     torch.cat((grad_r[level.rows], grad_output[level.rows]), -1),
                     level.positions,
@@ -889,6 +893,7 @@ class _Chunk(torch.autograd.Function):
                     state,
                     new,
                     grads,
+                    dots,
                 ),
             )
         slot_grads = chunk_states_backward(
@@ -905,6 +910,7 @@ class _Chunk(torch.autograd.Function):
             plan.segments,
             plan.full,
             grads,
+            dots,
         )
         del grads
         grad_key, grad_value, grad_alpha, grad_beta = (
@@ -934,6 +940,7 @@ class _Chunk(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -959,13 +966,22 @@ def delta(
         raise ValueError("GDN tape dtype must be float32 or bfloat16")
     if replay.tape_dtype != torch.float32 and replay.read_backend != "triton":
         raise ValueError("A bfloat16 GDN tape requires the triton read backend")
+    if replay.dot_precision:
+        if replay.read_backend != "triton":
+            raise ValueError("GDN dot precision requires the triton read backend")
+        from .gdn_kernel import DOT_PRECISIONS, DOTS
+
+        if not replay.dot_precision.keys() <= DOTS:
+            raise ValueError(f"GDN dot precision kernels must be among {sorted(DOTS)}")
+        if not set(replay.dot_precision.values()) <= DOT_PRECISIONS:
+            raise ValueError(f"GDN dot precisions must be among {sorted(DOT_PRECISIONS)}")
     with torch.autocast(query.device.type, enabled=False):
         inputs = tuple(x.float() for x in (query, key, value, alpha, beta))
         query, key, value, alpha, beta = inputs
         save = torch.is_grad_enabled() and any(x.requires_grad for x in inputs)
         if replay.read_backend == "triton":
-            plan, tape = replay.chunk_plan, replay.tape_dtype
-            return _Chunk.apply(query, key, value, alpha, beta, plan, save, tape)
+            plan, tape, dots = replay.chunk_plan, replay.tape_dtype, replay.dot_precision
+            return _Chunk.apply(query, key, value, alpha, beta, plan, save, tape, dots)
         query = query * torch.rsqrt(query.square().sum(-1, keepdim=True) + 1e-6)
         key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
         return _Delta.apply(query, key, value, alpha, beta, replay, save)
