@@ -1,4 +1,4 @@
-"""Record and freely reproduce a real closed-loop Health Gathering H+Delta run."""
+"""Record a Doom trajectory, fit a student to the trace, and evaluate its live game."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .environment import ACTIONS, Setup, frame_hash, make_env, provenance, save_frame, snapshot
+from .environment import Setup, make_env
 from .gpu import apply_memory_limit, memory_limit_gib, require_free_gpu
+from .rollout import assess as assess
+from .rollout import paired_role_decodes, run_episode
 
 
 def load(path):
@@ -43,202 +45,7 @@ def require_replay_options(report, setup):
     return report
 
 
-def assess(data):
-    steps = data["steps"]
-    recoveries = sum(row["health_after"] > row["health_before"] for row in steps)
-    consolidated = sum(row["consolidated"] for row in steps)
-    h_used = any(row["h_before"] > data["initial_h_tokens"] for row in steps)
-    alive = bool(steps) and not steps[-1]["dead"]
-    # Living reward alone is insufficient: require actual healing and use of consolidated H.
-    return {
-        "health_recoveries": recoveries,
-        "alive": alive,
-        "consolidations": consolidated,
-        "consolidated_h_read": h_used,
-        "goal_achieved": recoveries >= 1 and alive and consolidated >= 1 and h_used,
-        "actions": len(steps),
-        "return": steps[-1]["return"] if steps else 0.0,
-        "final_health": steps[-1]["health_after"] if steps else None,
-    }
-
-
-async def run_episode(port, cfg, environment, output, *, control="normal"):
-    """Same agent routine for CUDA inference and explicitly labeled CPU scheduler tests."""
-    from .agent import choose_action, commit_history, free_blocks, make_prompting, parallel
-
-    if control not in {"normal", "mirror", "blank"}:
-        raise ValueError("Use normal, mirror, or blank control")
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    observation, _ = environment.reset(seed=cfg.seed)
-    previous = current = observation["screen"].copy()
-    save_frame(current, output / "frames/000.png")
-    initial_state = snapshot(environment)
-    prompting = make_prompting(port, cfg)
-    for name, token in zip(prompting.decision_names, prompting.decision_token_ids, strict=True):
-        if port.tokenizer.encode(name, add_special_tokens=False) != [token]:
-            raise ValueError(f"Action must have exactly one token: {name}")
-    prompt, history, images, delta = await parallel(*(port.create_block() for _ in range(4)))
-    persistent = [prompt, history, images, delta]
-    steps = []
-    events = []
-
-    def encode(text):
-        return port.tokenizer(text, return_tensors="pt", add_special_tokens=False)
-
-    def event(name, step, **extra):
-        trace = port.recorded.get_trace()
-        events.append(
-            {
-                "event": name,
-                "step": step,
-                "trace_step": trace.steps,
-                "trace_rows": trace.num_tokens,
-                "blocks": [
-                    {
-                        "id": b.block_id,
-                        "tokens": b.num_tokens,
-                        "mrope_span": getattr(b, "mrope_span", b.num_tokens),
-                    }
-                    for b in persistent
-                ],
-                **extra,
-            }
-        )
-
-    try:
-        await port(**encode(prompting.common_prompt), cache_view=[prompt], return_logits=False)
-        await port(
-            **encode(prompting.history_init), cache_view=[prompt, history], return_logits=False
-        )
-        initial_h_tokens = history.num_tokens
-        for step in range(1, cfg.max_actions + 1):
-            port.step = step
-            before = snapshot(environment)
-            h_before = history.num_tokens
-            delta_before = delta.num_tokens
-            await port.free_block(images)
-            pair = (previous, current)
-            if control == "mirror":
-                pair = tuple(frame[:, ::-1].copy() for frame in pair)
-            elif control == "blank":
-                pair = tuple(frame.copy() for frame in pair)
-                for frame in pair:
-                    frame.fill(0)
-            await port(
-                **prompting.get_image_dict(*pair, without_eot=True, end_previous_turn=True),
-                cache_view=[prompt, history, delta, images],
-                return_logits=False,
-            )
-            event(
-                "observation",
-                step,
-                previous_frame_hash=frame_hash(previous),
-                current_frame_hash=frame_hash(current),
-                model_pixel_hashes=[frame_hash(f) for f in pair],
-            )
-            temporary = None
-            try:
-                action_id, description, thought, probes, temporary = await choose_action(
-                    port, prompting, prompt, history, delta, images, cfg
-                )
-                # This is the student's own action; evaluation never replays teacher actions.
-                observation, reward, terminated, truncated, _ = environment.step(action_id)
-                after = snapshot(environment)
-                action = ACTIONS[action_id]
-                event("env_action", step, action=action, probes=probes, health=after["health"])
-                consolidated = await commit_history(
-                    port,
-                    prompting,
-                    prompt,
-                    history,
-                    delta,
-                    step,
-                    description,
-                    thought,
-                    action,
-                    f"reward={reward:+.2f}, done={terminated or truncated}",
-                    cfg,
-                )
-                if consolidated:
-                    event("delta_to_h", step)
-                save_frame(observation["screen"], output / f"frames/{step:03d}.png")
-                row = {
-                    "step": step,
-                    "action": action,
-                    "action_id": int(action_id),
-                    "description": description,
-                    "thought": thought,
-                    "probes": probes,
-                    "health_before": before["health"],
-                    "health_after": after["health"],
-                    "game_tick": after["game_tick"],
-                    "return": after["return"],
-                    "reward": float(reward),
-                    "dead": after["dead"],
-                    "terminated": bool(terminated),
-                    "truncated": bool(truncated),
-                    "previous_frame_hash": frame_hash(previous),
-                    "current_frame_hash": frame_hash(current),
-                    "next_frame_hash": frame_hash(observation["screen"]),
-                    "h_before": h_before,
-                    "delta_before": delta_before,
-                    "h_after": history.num_tokens,
-                    "delta_after": delta.num_tokens,
-                    "consolidated": consolidated,
-                }
-                steps.append(row)
-                print(
-                    f"step={step} action={action} health={before['health']}->{after['health']} "
-                    f"H={history.num_tokens} Delta={delta.num_tokens}",
-                    flush=True,
-                )
-            finally:
-                if temporary is not None:
-                    await free_blocks(port, temporary)
-            if terminated or truncated:
-                stop_reason = "death" if after["dead"] else "episode_end"
-                break
-            partial = {"steps": steps, "initial_h_tokens": initial_h_tokens}
-            if step >= cfg.min_actions and assess(partial)["goal_achieved"]:
-                stop_reason = "health_recovered"
-                break
-            if history.num_tokens + delta.num_tokens >= cfg.history_token_limit:
-                stop_reason = "history_limit"
-                break
-            previous, current = current, observation["screen"].copy()
-        else:
-            stop_reason = "action_budget"
-        prompts = {
-            name: getattr(prompting, name)
-            for name in (
-                "common_prompt",
-                "history_init",
-                "describer_init",
-                "actor_init",
-                "mailbox_bridge",
-                "actor_probe_prompt",
-            )
-        }
-        data = {
-            "setup": asdict(cfg),
-            "control": control,
-            "steps": steps,
-            "events": events,
-            "initial_state": initial_state,
-            "initial_h_tokens": initial_h_tokens,
-            "prompts": prompts,
-            "stop_reason": stop_reason,
-            "provenance": provenance(),
-        }
-        data["assessment"] = assess(data)
-        return data
-    finally:
-        await free_blocks(port, persistent)
-
-
 async def collect(model, output, setup=None, *, control="normal"):
-    # Check headroom before loading; shared use requires explicit authorization.
     require_free_gpu()
     import torch
     from minisgl import AsyncLLM
@@ -271,6 +78,7 @@ async def collect(model, output, setup=None, *, control="normal"):
         with RecordedAsyncLLM(llm) as recorded:
             port = TargetRecorder(recorded)
             data = await run_episode(port, cfg, env, output.with_suffix(""), control=control)
+            paired_role_decodes(recorded.get_trace(), port.samples.values())
             data.update(port.export())
         data.update(
             model=str(model),
@@ -384,17 +192,9 @@ def parameter_delta(base, checkpoint):
     def first_qproj(folder, key=None):
         for file in sorted(Path(folder).glob("*.safetensors")):
             with safe_open(file, framework="pt", device="cpu") as f:
-                match = (
-                    key
-                    if key in f.keys()
-                    else (
-                        next((k for k in f.keys() if k.endswith("q_proj.weight")), None)
-                        if key is None
-                        else None
-                    )
-                )
-                if match is not None:
-                    return match, f.get_tensor(match).float()
+                for name in f.keys():
+                    if name == key or (key is None and name.endswith("q_proj.weight")):
+                        return name, f.get_tensor(name).float()
         raise ValueError(f"Missing q_proj weight in {folder}")
 
     key, before = first_qproj(base)
@@ -407,7 +207,9 @@ def parameter_delta(base, checkpoint):
     }
 
 
-def train(teacher_path, student, baseline_path, output, *, steps=80, lr=3e-6):
+def train(
+    teacher_path, student, baseline_path, output, *, steps=80, lr=3e-6, teacher_parity_path=None
+):
     require_free_gpu()
     import torch
 
@@ -426,20 +228,32 @@ def train(teacher_path, student, baseline_path, output, *, steps=80, lr=3e-6):
         raise ValueError("Different conditions")
     if teacher["steps"][0]["current_frame_hash"] != baseline["steps"][0]["current_frame_hash"]:
         raise ValueError("Different initial state")
+    example = prepare_replay_source(teacher)
+    paired_role_decodes(example["trace"], teacher["samples"])
     output = Path(output)
     # CLI training has the same mandatory parity gates as the notebook.
     for source, parity_path, dtype in (
-        (teacher_path, output / "teacher_initial_parity.json", teacher["setup"]["dtype"]),
+        (
+            teacher_path,
+            Path(teacher_parity_path)
+            if teacher_parity_path
+            else output / "teacher_initial_parity.json",
+            teacher["setup"]["dtype"],
+        ),
         (baseline_path, output / "student_initial_parity.json", "float32"),
     ):
         if not parity_path.exists():
             check_replay(source, parity_path, dtype=dtype)
         parity = require_replay_options(load(parity_path), teacher["setup"])
         digest = hashlib.sha256(Path(source).read_bytes()).hexdigest()
-        if not parity["parity"]["passed"] or parity.get("source_sha256") != digest:
+        if (
+            not parity["parity"]["passed"]
+            or parity.get("source_sha256") != digest
+            or parity.get("dtype") != dtype
+        ):
             raise RuntimeError("Saved parity failed or belongs to a different rollout")
     result = train_student(
-        prepare_replay_source(teacher),
+        example,
         str(student),
         output / "checkpoint",
         steps=steps,
@@ -483,7 +297,7 @@ def verify(teacher_path, checkpoint, training_path, output):
             "replay_options": replay_options(data["setup"]),
         },
     )
-    if error >= 1e-5:
+    if not error < 1e-5:
         raise RuntimeError("Checkpoint reload changed replay loss")
     return result
 
@@ -514,6 +328,7 @@ def inspect_rollout(source):
         "rows": trace.num_tokens,
         "targets": len(rows),
         "image_requests": len(images),
+        "paired_role_decodes": paired_role_decodes(trace, data["samples"]),
         "decode_batch_sizes": [len(b.requests) for b in trace.batches if b.kind == "decode"],
         "append_operations": sum(bool(u.refs) for u in trace.updates),
         "clear_operations": sum(not u.refs for u in trace.updates),
@@ -522,52 +337,67 @@ def inspect_rollout(source):
     }
 
 
-def compare(teacher_path, before_path, after_path, output):
+def role_tokens(data):
+    """Group emitted tokens by role, preserving their game step."""
+    streams = {role: [] for role in ("descriptor", "thinker", "actor")}
+    for sample in sorted(data["samples"], key=lambda s: s["emission"]):
+        streams[sample["role"]].append((sample["step"], sample["token"]))
+    return streams
+
+
+def _compare_episode(teacher, student):
     import difflib
 
+    if any(
+        student[k] != teacher[k]
+        for k in ("setup", "prompts", "provenance", "initial_state", "control")
+    ):
+        raise ValueError("Different closed-loop initial conditions")
+    expected, actual = role_tokens(teacher), role_tokens(student)
+    roles = {}
+    for role, tokens in expected.items():
+        other = actual[role]
+        roles[role] = {
+            "exact": tokens == other,
+            "teacher_tokens": len(tokens),
+            "student_tokens": len(other),
+            "sequence_similarity": difflib.SequenceMatcher(
+                None, tokens, other, autojunk=False
+            ).ratio(),
+        }
+
+    def outcomes(game):
+        return [(s["health_after"], s["next_frame_hash"], s["game_tick"]) for s in game["steps"]]
+
+    def checkpoints(game):
+        probes = [
+            (s["step"], s["emission"])
+            for s in sorted(game["samples"], key=lambda s: s["emission"])
+            if s["role"] == "actor"
+        ]
+        turns = [(s["action"], len(s["probes"]), s["consolidated"]) for s in game["steps"]]
+        return probes, turns
+
+    actions = [s["action"] for s in student["steps"]]
+    return {
+        "assessment": student["assessment"],
+        "roles": roles,
+        "actions": actions,
+        "exact_actions": actions == [s["action"] for s in teacher["steps"]],
+        "exact_outcomes_and_pixels": outcomes(student) == outcomes(teacher),
+        "same_checkpoint_schedule": checkpoints(student) == checkpoints(teacher),
+        "exact_role_tokens": all(r["exact"] for r in roles.values()),
+    }
+
+
+def compare(teacher_path, before_path, after_path, output=None):
     teacher = load(teacher_path)
     assert_real(teacher)
     results = {}
     for name, path in (("before", before_path), ("after", after_path)):
-        data = load(path)
-        assert_real(data)
-        if any(
-            data[k] != teacher[k]
-            for k in ("setup", "prompts", "provenance", "initial_state", "control")
-        ):
-            raise ValueError("Different closed-loop initial conditions")
-        role = {}
-        for kind in ("descriptor", "thinker", "actor"):
-            ids = lambda d: [
-                s["token"]
-                for s in sorted(d["samples"], key=lambda s: s["emission"])
-                if s["role"] == kind
-            ]
-            a, b = ids(teacher), ids(data)
-            role[kind] = {
-                "exact": a == b,
-                "teacher_tokens": len(a),
-                "student_tokens": len(b),
-                "sequence_similarity": difflib.SequenceMatcher(None, a, b, autojunk=False).ratio(),
-            }
-        actions = [s["action"] for s in data["steps"]]
-        expected = [s["action"] for s in teacher["steps"]]
-        outcome = lambda d: [
-            (s["health_after"], s["next_frame_hash"], s["game_tick"]) for s in d["steps"]
-        ]
-        equal_outcomes = outcome(data) == outcome(teacher)
-        event_sig = lambda d: [
-            (s["action"], len(s["probes"]), s["consolidated"]) for s in d["steps"]
-        ]
-        results[name] = {
-            "assessment": data["assessment"],
-            "roles": role,
-            "actions": actions,
-            "exact_actions": actions == expected,
-            "exact_outcomes_and_pixels": equal_outcomes,
-            "same_checkpoint_schedule": event_sig(data) == event_sig(teacher),
-            "exact_role_tokens": all(v["exact"] for v in role.values()),
-        }
+        student = load(path)
+        assert_real(student)
+        results[name] = _compare_episode(teacher, student)
     result = {
         "replay_options": replay_options(teacher["setup"]),
         "teacher": teacher["assessment"],
@@ -579,11 +409,12 @@ def compare(teacher_path, before_path, after_path, output):
         and results["after"]["same_checkpoint_schedule"]
         and results["after"]["exact_outcomes_and_pixels"],
     }
-    save(output, result)
+    if output is not None:
+        save(output, result)
     return result
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect")
@@ -606,7 +437,7 @@ def main():
     c.add_argument("--output", required=True)
     c.add_argument("--steps", type=int, default=80)
     c.add_argument("--lr", type=float, default=3e-6)
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if a.command == "collect":
         setup = load(a.setup) if a.setup else {}
         if a.replay_attention_backend is not None:

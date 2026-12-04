@@ -16,15 +16,13 @@ def check(output, setup=None):
     from minisgl.models.qwen3_5_mrope import get_rope_index
     from transformers import AutoProcessor
 
-    from .agent import make_prompting
+    from .agent import DoomPrompts
 
     cfg = Setup(**(setup or {}))
     output = Path(output)
     env_result = environment_preflight(output, asdict(cfg))
     processor = AutoProcessor.from_pretrained("Qwen/Qwen3.5-0.8B", local_files_only=True)
-    prompt = make_prompting(
-        SimpleNamespace(processor=processor, tokenizer=processor.tokenizer), cfg
-    )
+    prompt = DoomPrompts(SimpleNamespace(processor=processor, tokenizer=processor.tokenizer), cfg)
     if not isinstance(prompt.common_prompt, str):
         raise TypeError("common_prompt must be chat text")
     env = make_env(cfg)

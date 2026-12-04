@@ -15,6 +15,7 @@ from minisgl.training import RecordedAsyncLLM, Trace
 from minisgl_examples.training.doom_health.environment import Setup, make_env
 from minisgl_examples.training.doom_health.experiment import run_episode
 from minisgl_examples.training.doom_health.recording import TargetRecorder
+from minisgl_examples.training.doom_health.rollout import paired_role_decodes
 
 from tests.core.test_async_cache_engine import StubSession
 from tests.core.test_async_llm import _make_llm
@@ -126,7 +127,7 @@ def test_hdelta_port_real_scheduler_and_environment(tmp_path):
     trace = Trace.from_dict(data["trace"])
     assert trace.to("cpu").num_tokens == len(data["targets"])
     assert any(u.refs for u in trace.updates)
-    assert any(len(b.requests) >= 2 for b in trace.batches)
+    assert paired_role_decodes(trace, data["samples"]) > 0
     assert {i for i, t in enumerate(data["targets"]) if t != -100} == {
         s["row"] for s in data["samples"]
     }
@@ -178,3 +179,21 @@ def test_cpu_toy_multimodal_replay_backprop(tmp_path, torch_reference_kernels):
     )
     optimizer.step()
     assert not torch.equal(before, model.lm_head.weight)
+
+
+def test_batched_prefill_does_not_count_as_parallel_decode(tmp_path):
+    from dataclasses import replace
+
+    data = record(tmp_path)
+    trace = Trace.from_dict(data["trace"])
+    assert any(b.kind == "prefill" and len(b.requests) > 1 for b in trace.batches)
+    # Preserve row order and labels but schedule each decode request separately.
+    trace.batches = [
+        replace(batch, requests=requests)
+        for batch in trace.batches
+        for requests in (
+            [(r,) for r in batch.requests] if batch.kind == "decode" else [batch.requests]
+        )
+    ]
+    with pytest.raises(ValueError, match="shared decode"):
+        paired_role_decodes(trace, data["samples"])

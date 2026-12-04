@@ -170,7 +170,17 @@ def test_train_and_reload_pass_the_same_configured_trace(tmp_path, monkeypatch):
     from minisgl_examples.training.doom_health import experiment as exp
 
     trace = Trace(
-        batches=[ForwardBatch(0, "prefill", (ForwardRequest((1, 2), 0, 0, ((0, 0),)),))], steps=1
+        batches=[
+            ForwardBatch(
+                0,
+                "decode",
+                (
+                    ForwardRequest((1,), 0, 0, ((0, 0),)),
+                    ForwardRequest((2,), 1, 0, ((1, 0),)),
+                ),
+            )
+        ],
+        steps=1,
     )
     setup = {
         "dtype": "float16",
@@ -181,7 +191,8 @@ def test_train_and_reload_pass_the_same_configured_trace(tmp_path, monkeypatch):
         "runtime": {"kind": "async_llm_cuda"},
         "setup": setup,
         "trace": asdict(trace),
-        "targets": [-100, 2],
+        "targets": [1, 2],
+        "samples": [{"row": 0, "role": "descriptor"}, {"row": 1, "role": "thinker"}],
         "assessment": {"goal_achieved": True},
         "prompts": {},
         "provenance": {},
@@ -201,6 +212,7 @@ def test_train_and_reload_pass_the_same_configured_trace(tmp_path, monkeypatch):
             output,
             {
                 "parity": {"passed": True},
+                "dtype": kwargs["dtype"],
                 "replay_options": exp.replay_options(setup),
                 "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
             },
@@ -234,32 +246,14 @@ def test_train_and_reload_pass_the_same_configured_trace(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit_sharing", [False, True])
-def test_notebook_requires_opt_in_for_an_occupied_gpu(monkeypatch, explicit_sharing):
-    import ast
-    import json
-    import os
-    from pathlib import Path
+def test_device_selection_respects_sharing(monkeypatch, explicit_sharing):
+    from minisgl_examples.training.doom_health import gpu
 
-    from minisgl_examples.training.doom_health import experiment, gpu
-
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.delenv("DOOM_ALLOW_SHARED_GPU", raising=False)
     monkeypatch.setenv("DOOM_GPU_LIMIT_GIB", "32")
     if explicit_sharing:
         monkeypatch.setenv("DOOM_ALLOW_SHARED_GPU", "1")
-    notebook = Path(experiment.__file__).with_name("doom_health_overfit.ipynb")
-    cell = next(c for c in json.loads(notebook.read_text())["cells"] if c["cell_type"] == "code")
-    defaults = [
-        node
-        for node in ast.parse("".join(cell["source"])).body
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Attribute)
-        and node.value.func.attr == "setdefault"
-        and node.value.args
-        and isinstance(node.value.args[0], ast.Constant)
-        and node.value.args[0].value == "DOOM_ALLOW_SHARED_GPU"
-    ]
-    exec(compile(ast.Module(body=defaults, type_ignores=[]), str(notebook), "exec"), {"os": os})
     monkeypatch.setattr(
         gpu.subprocess,
         "check_output",
@@ -269,4 +263,43 @@ def test_notebook_requires_opt_in_for_an_occupied_gpu(monkeypatch, explicit_shar
             else "1, GPU-test, 13843, 67237, 81559, 50\n"
         ),
     )
-    assert gpu.gpu_state()[0]["available"] is explicit_sharing
+    assert bool(gpu.available_gpus()) is explicit_sharing
+
+
+def test_exact_trajectory_respects_game_step_and_actor_timing():
+    from copy import deepcopy
+
+    from minisgl_examples.training.doom_health.experiment import _compare_episode
+
+    game = {
+        "setup": {},
+        "prompts": {},
+        "provenance": {},
+        "initial_state": {},
+        "control": "normal",
+        "assessment": {},
+    }
+    game["steps"] = [
+        {
+            "action": "forward",
+            "probes": [{}],
+            "consolidated": False,
+            "health_after": 92,
+            "next_frame_hash": str(i),
+            "game_tick": i * 4,
+        }
+        for i in (1, 2)
+    ]
+    game["samples"] = [
+        {"emission": 0, "step": 1, "role": "descriptor", "token": 12},
+        {"emission": 1, "step": 1, "role": "actor", "token": 4},
+        {"emission": 2, "step": 2, "role": "thinker", "token": 8},
+        {"emission": 3, "step": 2, "role": "actor", "token": 4},
+    ]
+    assert _compare_episode(game, game)["exact_role_tokens"]
+    shifted = deepcopy(game)
+    shifted["samples"][0]["step"] = 2
+    assert not _compare_episode(game, shifted)["exact_role_tokens"]
+    shifted = deepcopy(game)
+    shifted["samples"][0]["emission"], shifted["samples"][1]["emission"] = 1, 0
+    assert not _compare_episode(game, shifted)["same_checkpoint_schedule"]

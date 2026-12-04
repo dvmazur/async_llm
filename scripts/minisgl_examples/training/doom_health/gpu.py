@@ -71,20 +71,25 @@ def apply_memory_limit():
     torch.cuda.set_per_process_memory_fraction(min(budget / total, 1.0), 0)
 
 
-def require_free_gpu():
-    devices = gpu_state()
+def available_gpus():
+    """Return eligible devices within the caller's CUDA selection."""
+    try:
+        devices = gpu_state()
+    except FileNotFoundError:
+        return []
+
     requested = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if requested is not None:
-        candidates = [d for d in devices if requested in (str(d["index"]), d["uuid"])]
-        if len(candidates) != 1:
-            raise RuntimeError(
-                "Set CUDA_VISIBLE_DEVICES to exactly one physical GPU; restart a notebook kernel after changing it"
-            )
-    else:
-        candidates = [d for d in devices if d["available"]][:1]
-    if not candidates or not candidates[0]["available"]:
-        raise RuntimeError(
-            f"No free GPU or sufficient authorized shared VRAM for this stage: {devices}"
-        )
+    return [
+        device
+        for device in devices
+        if device["available"]
+        and (requested is None or requested in (str(device["index"]), device["uuid"]))
+    ]
+
+
+def require_free_gpu():
+    candidates = available_gpus()
+    if not candidates:
+        raise RuntimeError("No free GPU with sufficient memory in CUDA_VISIBLE_DEVICES")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(candidates[0]["index"])
     return candidates[0]
