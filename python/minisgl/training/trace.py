@@ -457,6 +457,11 @@ class Trace:
                     raise ValueError("Write span must be nonnegative")
                 for name in (*_IMAGE_INPUT_FIELDS, "mrope_positions"):
                     tensor = item.get(name)
+                    if name == "pixel_values" and tensor is not None and "column" in tensor:
+                        from minisgl.parquet_images import restore_pixels
+
+                        request[name] = TensorData.capture(restore_pixels(data["parquet_images"], tensor))
+                        continue
                     if tensor is not None:
                         request[name] = TensorData(
                             tuple(tensor["data"]), tuple(tensor["shape"]), tensor["dtype"]
