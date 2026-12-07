@@ -26,13 +26,13 @@ def _check_chat_template_inplace(tokenizer: PreTrainedTokenizerBase, model_path)
             pass
     return tokenizer
 
-def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+def load_tokenizer(model_path: str, *, trust_remote_code: bool = False) -> PreTrainedTokenizerBase:
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
     _check_chat_template_inplace(tokenizer, model_path)
     return tokenizer
 
-def load_processor(model_path: str):
-    processor = AutoProcessor.from_pretrained(model_path)
+def load_processor(model_path: str, *, trust_remote_code: bool = False):
+    processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=trust_remote_code)
     _check_chat_template_inplace(processor.tokenizer, model_path)
     return processor
 

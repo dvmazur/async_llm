@@ -41,9 +41,9 @@ torch.backends.cudnn.allow_tf32 = False
 
 
 @functools.lru_cache(maxsize=1)
-def _make_hf_model():
+def _make_hf_model(dtype=torch.float32):
     """HF reference model + processor."""
-    model = AutoModelForImageTextToText.from_pretrained(_MODEL_ID, dtype=torch.float32, device_map=_DEVICE).eval()
+    model = AutoModelForImageTextToText.from_pretrained(_MODEL_ID, dtype=dtype, device_map=_DEVICE).eval()
     return model, AutoProcessor.from_pretrained(_MODEL_ID)
 
 

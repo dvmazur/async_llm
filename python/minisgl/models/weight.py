@@ -149,6 +149,11 @@ def load_weight(model_path: str, device: torch.device, *,
     # Buffer for merge groups: merged_key -> {slot: tensor}
     merge_buf: Dict[str, Dict[str, torch.Tensor]] = {}
     expert_buf: Dict[str, Dict[int, torch.Tensor]] = {}
+    flash_next = config.qwen4_text is not None
+    if flash_next:
+        from .qwen4_exp_weights import load_ram_tables
+        yield from load_ram_tables(model_folder, config.qwen4_text)
+        files.sort()  # Pack adjacent expert shards before advancing to later layers.
     for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for name in f.keys():
@@ -163,6 +168,8 @@ def load_weight(model_path: str, device: torch.device, *,
                         continue
                     if name.startswith("model.visual.") and not config.is_multimodal:
                         continue
+                if flash_next and ".ngram_embedding.shard_" in name:
+                    continue
                 raw = f.get_tensor(name)
                 if raw.dtype == torch.float8_e4m3fn and quantization != "fp8":
                     raise ValueError(f"FP8 weight requires quantization='fp8': {name}")
@@ -171,7 +178,8 @@ def load_weight(model_path: str, device: torch.device, *,
                 name = name.removeprefix("language_model.")
                 tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config)
                 del raw
-                if (info := _get_merge_info(name)) is None:
+                info = None if flash_next and ".self_attn." in name else _get_merge_info(name)
+                if info is None:
                     out = (name, tensor)
                 else:
                     merged_key, slot, all_slots = info

@@ -380,18 +380,13 @@ class SharedCacheSession:
             self._copy_block(left, merged, destination_start=0)
         if right_tokens:
             self._copy_block(right, merged, destination_start=left_tokens)
-        if right_tokens and left_span:
-            self._shift_keys_(
-                block=merged,
-                start=left_tokens,
-                num_tokens=right_tokens,
-                position_shift=left_span,
-            )
+        self._join_key_frames(merged, left, right, left_tokens, right_tokens, left_span)
 
         self._finish_block_merge(
             destination=merged,
             left=left,
             right=right,
+            left_tokens=left_tokens,
             left_span=left_span,
             right_span=right_span,
             keep_left_state=False,
@@ -422,23 +417,26 @@ class SharedCacheSession:
             new_pages = self.page_allocator.alloc_pages(left.pages_needed(right_tokens))
             left.grow_pages(new_pages, right_tokens)
             self._copy_slots(source_slots, left, destination_start=left_tokens)
-            if left_span:
-                self._shift_keys_(
-                    block=left,
-                    start=left_tokens,
-                    num_tokens=right_tokens,
-                    position_shift=left_span,
-                )
+        self._join_key_frames(left, left, right, left_tokens, right_tokens, left_span)
 
         self._finish_block_merge(
             destination=left,
             left=left,
             right=right,
+            left_tokens=left_tokens,
             left_span=left_span,
             right_span=right_span,
             keep_left_state=True,
         )
         return left
+
+    def _join_key_frames(self, destination, left, right, left_tokens, right_tokens, left_span):
+        # The copied right keys may already include part or all of this offset.
+        destination.key_rope_origin = left.key_rope_origin if left_tokens else right.key_rope_origin
+        shift = destination.key_rope_origin + left_span - right.key_rope_origin
+        if right_tokens and shift:
+            self._shift_keys_(block=destination, start=left_tokens, num_tokens=right_tokens,
+                              position_shift=shift)
 
     def _finish_block_merge(
         self,
@@ -446,11 +444,15 @@ class SharedCacheSession:
         destination: CacheBlock,
         left: CacheBlock,
         right: CacheBlock,
+        left_tokens: int,
         left_span: int,
         right_span: int,
         keep_left_state: bool,
     ) -> None:
         """Merge token metadata and recurrent state after KV has been copied."""
+        if left.qsa_edges or right.qsa_edges:
+            self.engine.model.model.merge_index_blocks(
+                self.kv_cache, destination, left, right, left_tokens, destination.num_tokens - left_tokens, left_span)
         left_token_ids = list(left.token_ids)
         destination.token_ids = [*left_token_ids, *right.token_ids]
         merged_span = left_span + right_span
@@ -522,6 +524,8 @@ class SharedCacheSession:
         destination_slots = destination.token_slots_tensor()[
             destination_start : destination_start + source_slots.numel()
         ].to(torch.int64)
+        if hasattr(self.kv_cache, "copy_extra_slots"):
+            self.kv_cache.copy_extra_slots(source_slots, destination_slots)
         for layer_idx in range(self.kv_cache.num_layers):
             k_cache = self.kv_cache.k_cache(layer_idx)
             v_cache = self.kv_cache.v_cache(layer_idx)
@@ -539,6 +543,8 @@ class SharedCacheSession:
         position_shift: int,
     ) -> None:
         """Move stored keys into the left block's position frame."""
+        if getattr(self.kv_cache, "stores_unrotated_keys", False):
+            return
         slots = block.token_slots_tensor()[start : start + num_tokens].to(torch.int64)
         corrections = torch.full(
             (num_tokens,), position_shift, dtype=torch.int64, device=self.device

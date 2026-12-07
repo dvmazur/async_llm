@@ -24,7 +24,7 @@ from minisgl_examples.training.trainer_hf import (
 from transformers import TrainingArguments
 
 from tests.training.fixtures import cpu_profiling as cpu_profiling
-from tests.training.models import tiny_hybrid, tiny_model
+from tests.training.models import tiny_model, torch_hybrid
 from tests.training.workloads import causal_trace, mutation_trace
 
 
@@ -216,7 +216,7 @@ def test_lora_replay_only_trains_adapters():
 
 def test_lora_replay_trains_qwen35_linear_attention_adapters():
     model = sft_hf._apply_lora(
-        tiny_hybrid(),
+        torch_hybrid(),
         SimpleNamespace(lora_rank=4, lora_alpha=8, lora_dropout=0.0),
     ).train()
     trace = mutation_trace()

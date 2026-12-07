@@ -66,6 +66,7 @@ os.environ.setdefault("USE_TORCH_COMPILE", "0")
 
 import gc
 import sys
+from functools import partial
 from typing import List
 
 import pytest
@@ -79,14 +80,9 @@ if _ASYNC_REASONING_ROOT not in sys.path:
 
 import transformers
 
-# AsyncReasoning was written against transformers==4.51 (per its
-# requirements.txt) but minisgl requires >=4.56.  Two API changes broke
-# direct compatibility:
-#   (a) Cache.__init__ now requires `layers=` or `layer_class_to_replicate=`.
-#   (b) DynamicCache no longer exposes `key_cache` / `value_cache` lists --
-#       data lives in `self.layers[i].keys` / `.values`.
-# Patch both before importing AsyncReasoning so its CacheBlock works
-# unchanged.
+# AsyncReasoning targets Transformers 4.51. Its CacheBlock expects an empty
+# cache constructor and top-level key/value lists. Adapt these APIs for the
+# lifetime of this test module so the external implementation runs unchanged.
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 
 _ORIG_CACHE_INIT = Cache.__init__
@@ -98,7 +94,20 @@ def _patched_cache_init(self, *args, **kwargs):
     return _ORIG_CACHE_INIT(self, *args, **kwargs)
 
 
-Cache.__init__ = _patched_cache_init
+def _supply_cache_metadata(model, args, kwargs):
+    # Transformers 5 stopped forwarding RoPE metadata to Cache.update.
+    # AsyncReasoning uses the original worker positions to rebase each write.
+    view = kwargs["past_key_values"]
+    # The view stores blocks outside DynamicCache.layers. The legacy manager's
+    # mask already includes left padding and all writes from this forward.
+    key_length = kwargs["attention_mask"].shape[-1]
+    query_start = key_length - kwargs["input_ids"].shape[-1]
+    view.get_mask_sizes = lambda query_length, layer_idx: (key_length, 0)
+    view.get_query_offset = lambda layer_idx=0: query_start
+    cos, sin = model.model.rotary_emb(model.get_input_embeddings().weight, kwargs["position_ids"])
+    view.update = partial(type(view).update, view, cache_kwargs={
+        "cos": cos, "sin": sin, "cache_position": kwargs["cache_position"],
+    })
 
 
 class _LegacyLayerListProxy:
@@ -144,10 +153,7 @@ def _make_legacy_prop(attr_name: str):
     return property(_getter)
 
 
-DynamicCache.key_cache = _make_legacy_prop("keys")
-DynamicCache.value_cache = _make_legacy_prop("values")
-
-import shared_cache as ar_sc  # type: ignore  # noqa: E402  (must come after patches)
+import shared_cache as ar_sc  # type: ignore  # noqa: E402
 from minisgl.shared_cache import (
     SharedCacheSession,
     WorkerGroup,
@@ -162,6 +168,21 @@ from minisgl.shared_cache import (
 # always have a default model to draw config from; the env var overrides
 # it for users who want to test against a different family.
 DEFAULT_CONFIG_MODEL = "Qwen/Qwen2.5-0.5B"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def legacy_cache_api():
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Cache, "__init__", _patched_cache_init)
+        patch.setattr(DynamicCache, "key_cache", _make_legacy_prop("keys"), raising=False)
+        patch.setattr(DynamicCache, "value_cache", _make_legacy_prop("values"), raising=False)
+        if "default" not in ROPE_INIT_FUNCTIONS:
+            from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
+
+            patch.setitem(ROPE_INIT_FUNCTIONS, "default", Qwen2RotaryEmbedding.compute_default_rope_parameters)
+        yield
 
 E2E_MODEL_PATH = os.environ.get("MINISGL_E2E_MODEL", "")
 
@@ -317,6 +338,27 @@ def test_rope_kernel_zero_offset_is_identity_both(kernel_config):
     assert torch.allclose(out_m, out_a, atol=1e-6)
 
 
+@torch.inference_mode()
+def test_hf5_reference_respects_left_padding():
+    if int(transformers.__version__.split(".")[0]) < 5:
+        pytest.skip("The compatibility hook targets Transformers 5")
+    config = transformers.Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64,
+                                      num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)
+    config._attn_implementation = "eager"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(123)
+        model = transformers.Qwen2ForCausalLM(config).eval()
+    prompt, long_tail, short_tail = [ar_sc.CacheBlock(config=config) for _ in range(3)]
+    with model.register_forward_pre_hook(_supply_cache_metadata, with_kwargs=True):
+        _async_reasoning_prefill(model, prompt, torch.tensor([31]))
+        _async_reasoning_decode_step(model, [[prompt, long_tail]], [long_tail], 22)
+        manager = ar_sc.SharedCacheManager([[prompt, long_tail], [prompt, short_tail]])
+        actual = model(**manager.get_input_kwargs(torch.tensor([[25], [12]]))).logits[:, -1]
+    for worker, ids in enumerate(([31, 22, 25], [31, 12])):
+        expected = model(torch.tensor([ids]), use_cache=False).logits[0, -1]
+        torch.testing.assert_close(actual[worker], expected, atol=1e-5, rtol=1e-5)
+
+
 def test_rope_kernel_inverse_offset_undoes_rotation(kernel_config):
     """Rotating by +delta then -delta must recover the original keys.  Verify
     independently in both implementations and confirm they agree."""
@@ -398,6 +440,8 @@ def hf_model(engine_and_session):
         device_map="cuda:0",
     )
     model.eval()
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        model.register_forward_pre_hook(_supply_cache_metadata, with_kwargs=True)
     yield model
     del model
     gc.collect()

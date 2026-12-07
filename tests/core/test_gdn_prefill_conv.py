@@ -130,3 +130,27 @@ def test_prefill_conv_graph_dynamic_shapes_and_pointers():
     # Later replays must not overwrite earlier worker-owned output allocations.
     for tensor, snapshot in retained:
         torch.testing.assert_close(tensor, snapshot, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_flash_next_rounds_convolution_before_silu():
+    torch.manual_seed(53)
+    lengths, channels, width = [2, 7, 3], 128, 4
+    buf = make_buffers(channels, width, torch.bfloat16, sum(lengths) + 2)
+    chains, targets = sources(buf, len(lengths))
+    qkv = torch.randn(buf.rows, channels, device=buf.device, dtype=buf.dtype)
+    weight = torch.randn(channels, 1, width, device=buf.device, dtype=buf.dtype)
+    buf.prepare(chains, targets, lengths)
+    try:
+        for layer in range(2):
+            prior = buf.conv(layer)
+            parts = []
+            for i, fresh in enumerate(qkv[:sum(lengths)].split(lengths)):
+                seq = torch.cat((prior[i:i+1], fresh.T[None]), dim=-1)
+                conv = F.conv1d(seq, weight, padding=width - 1, groups=channels)
+                parts.append(F.silu(conv[:, :, width:seq.shape[-1]])[0].T)
+            result = buf.convolve(layer, qkv, weight, round_sum=True)
+            torch.testing.assert_close(result[:sum(lengths)], torch.cat(parts), rtol=0, atol=0)
+            assert torch.count_nonzero(result[sum(lengths):]) == 0
+    finally:
+        buf.publish(False)

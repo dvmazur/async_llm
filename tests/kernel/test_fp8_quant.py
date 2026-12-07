@@ -94,7 +94,7 @@ def test_exact_sglang_quantizer(rows):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize('rows,n,k',[(1,1024,3584),(2,1024,2048),(5,3584,1024),
                                     (64,1024,2048),(128,1024,3584),(137,2048,1024)])
-def test_linear_matches_sglang_cutlass(rows,n,k):
+def test_linear_matches_sglang_quantized_reference(rows,n,k):
     if torch.cuda.get_device_capability() < (8,9):
         pytest.skip('SGLang native FP8 reference requires Ada or newer')
     reference=pytest.importorskip('sglang.srt.layers.quantization.fp8_utils')
@@ -102,7 +102,15 @@ def test_linear_matches_sglang_cutlass(rows,n,k):
     x=torch.randn(rows,k,device='cuda',dtype=torch.bfloat16)
     w,s=random_weight((n,k))
     actual=block_fp8_linear(x,w,s)
-    expected=reference.cutlass_w8a8_block_fp8_linear_with_fallback(x,w,[128,128],s)
+    if torch.cuda.get_device_capability()[0] == 12:
+        expected = reference.cutlass_w8a8_block_fp8_linear_with_fallback(x,w,[128,128],s)
+    else:
+        # SGLang's blockwise CUTLASS kernel is SM120-only. On other GPUs
+        # check the same SGLang-quantized inputs with an independent FP64 GEMM.
+        q, scales = reference.sglang_per_token_group_quant_fp8(x, 128)
+        x64 = q.double() * scales.double().repeat_interleave(128, dim=1)
+        w64 = w.double() * s.double().repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+        expected = (x64 @ w64.T).to(x.dtype)
     relative=(actual.float()-expected.float()).norm()/expected.float().norm()
     assert relative<2e-4
     assert (actual==expected).float().mean()>.999

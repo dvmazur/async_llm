@@ -35,7 +35,12 @@ def create_kvcache_pool(
 ) -> BaseKVCachePool:
     from .mha_pool import MHAKVCache  # TODO: support other variants (e.g. MLA)
 
-    return MHAKVCache(
+    pool_cls, extra = MHAKVCache, {}
+    if model_config.qwen4_text is not None:
+        from .qsa_pool import QSAPool
+        pool_cls, extra = QSAPool, {"hf": model_config.qwen4_text}
+    return pool_cls(
+        **extra,
         num_kv_heads=model_config.num_kv_heads,
         num_pages=num_pages,
         page_size=page_size,

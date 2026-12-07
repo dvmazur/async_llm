@@ -63,13 +63,15 @@ class ModelConfig:
     linear_conv_kernel_dim: int = 0
     # Multimodal (Qwen3.5 vision) extensions; None/absent for text-only models.
     mrope_section: tuple[int, ...] | None = None
-    vision_config: VisionConfig | None = None
+    vision_config: VisionConfig | PreTrainedConfig | None = None
     image_token_id: int = -1
     video_token_id: int = -1
     vision_start_token_id: int = -1
     vision_end_token_id: int = -1
     # Serialized square FP8 blocks are indivisible when partitioning MLPs.
     weight_block_size: int = 1
+    qwen4_text: PreTrainedConfig | None = None
+    qwen4_hf_fp8: bool = False
 
     @property
     def is_multimodal(self) -> bool:
@@ -77,7 +79,7 @@ class ModelConfig:
 
     @property
     def is_moe(self) -> bool:
-        return "moe" in self.model_type
+        return "moe" in self.model_type or self.qwen4_text is not None
 
     @property
     def is_hybrid(self) -> bool:
@@ -93,7 +95,7 @@ class ModelConfig:
         """Number of layers that own a real KV cache (full-attention layers)."""
         if self.layer_types is None:
             return self.num_layers
-        return sum(t == "full_attention" for t in self.layer_types)
+        return sum(t in ("full_attention", "indexed_attention") for t in self.layer_types)
 
     @property
     def num_linear_layers(self) -> int:
@@ -170,8 +172,12 @@ class ModelConfig:
 
         # Vision tower + multimodal token ids (from the top-level multimodal config).
         vc = getattr(top, "vision_config", None)
+        quantization = getattr(top, "quantization_config", None) or {}
         vision_config = None
-        if vc is not None:
+        qwen4 = model_type in ("qwen4_exp_text", "qwen4_moe_text")
+        if qwen4:
+            vision_config = vc
+        elif vc is not None:
             vision_config = VisionConfig(
                 depth=vc.depth,
                 hidden_size=vc.hidden_size,
@@ -187,6 +193,8 @@ class ModelConfig:
             )
 
         return cls(
+            qwen4_text=config if qwen4 else None,
+            qwen4_hf_fp8=qwen4 and quantization.get("quant_method") == "fp8",
             num_layers=config.num_hidden_layers,
             num_qo_heads=config.num_attention_heads,
             num_kv_heads=num_kv_heads,
@@ -226,7 +234,5 @@ class ModelConfig:
             video_token_id=getattr(top, "video_token_id", -1),
             vision_start_token_id=getattr(top, "vision_start_token_id", -1),
             vision_end_token_id=getattr(top, "vision_end_token_id", -1),
-            weight_block_size=(getattr(top, "quantization_config", None) or {}).get(
-                "weight_block_size", [1, 1]
-            )[0],
+            weight_block_size=quantization.get("weight_block_size", [1, 1])[0],
         )

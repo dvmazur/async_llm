@@ -45,6 +45,8 @@ class CacheBlock:
         self.device = device
         self.page_size = page_size
         # Page-start token slots (multiples of page_size), one per owned page.
+        self.qsa_edges = {}  # per-layer first/last raw index keys for crossing groups
+        self.key_rope_origin = 0  # RoPE position of the first stored attention key
         self.page_starts: List[int] = []
         self.num_tokens: int = 0
         # Host-side copy of the token ids stored in this block, in block order.
@@ -181,6 +183,8 @@ class CacheBlock:
         self.invalidate_gdn_state()
         pages = list(self.page_starts)
         self.page_starts.clear()
+        self.qsa_edges.clear()
+        self.key_rope_origin = 0
         self.num_tokens = 0
         self.mrope_span_override = None
         self.token_ids.clear()

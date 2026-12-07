@@ -188,7 +188,9 @@ def fused_moe_kernel(
             a_s = tl.load(a_scale_ptr + (offs_token // top_k) * (K // 128) + k,
                           token_mask, other=0)
             b_s = tl.load(b_scale_ptr + (off_experts * (N // 128) + offs_bn // 128) * (K // 128) + k)
-            accumulator += tl.dot(a, b) * (a_s[:, None] * b_s[None, :])
+            # Hopper's fast FP8 accumulator can change the next projection's
+            # quantized inputs. Accumulate each scale group in FP32.
+            accumulator += tl.dot(a, b, max_num_imprecise_acc=0) * (a_s[:, None] * b_s[None, :])
         else:
             accumulator += tl.dot(a, b)
         # Advance the ptrs to the next K block.

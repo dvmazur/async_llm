@@ -168,9 +168,11 @@ def _recurrent_gated_delta_rule(
 # (core (B, T, H, Dv), final_state (B, H, Dk, Dv)).
 
 
-def _chunk_delta(query, key, value, g, beta, initial_state=None):
+def _chunk_delta(query, key, value, g, beta, initial_state=None, *, torch_rule=_chunk_gated_delta_rule,
+                 short_shared_prefill=False):
     if _fla_chunk is not None:
-        return _fla_chunk(
+        rule = _fla_recurrent if short_shared_prefill else _fla_chunk
+        return rule(
             query,
             key,
             value,
@@ -182,7 +184,7 @@ def _chunk_delta(query, key, value, g, beta, initial_state=None):
             output_final_state=True,
             use_qk_l2norm_in_kernel=True,
         )
-    return _chunk_gated_delta_rule(query, key, value, g, beta, initial_state=initial_state)
+    return torch_rule(query, key, value, g, beta, initial_state=initial_state)
 
 
 def _recurrent_delta(query, key, value, g, beta, initial_state):
@@ -267,6 +269,12 @@ class Qwen3_5GatedDeltaNet(BaseOP):
     Unlike Qwen3-Next, Qwen3.5 keeps the projections separate (`in_proj_qkv/z/a/b`),
     so no head-interleaving reordering is needed.
     """
+
+    _torch_chunk_rule = staticmethod(_chunk_gated_delta_rule)
+    _conv_prefill = staticmethod(_prefill_conv_silu)
+    _conv_decode = staticmethod(_decode_conv_silu)
+    _recurrent = staticmethod(_recurrent_delta)
+    _round_conv_sum = False
 
     def __init__(self, config: ModelConfig, linear_idx: int):
         tp_size = get_tp_info().size
@@ -374,19 +382,22 @@ class Qwen3_5GatedDeltaNet(BaseOP):
         assert offset == x.shape[0], "prefill_segments do not cover the batch"
         return torch.cat(outs, dim=0)
 
+    def _project_prefill_output(self, core):
+        return self.out_proj.forward(core)
+
     def _forward_ar_prefill_prepared(self, x, buffers):
         lin, length = self._lin_idx, x.shape[0]
         qkv = self.in_proj_qkv.forward(x)
         z = self.in_proj_z.forward(x)
         a = self.in_proj_a.forward(x)
         b = self.in_proj_b.forward(x)
-        q, k, v = self._split_heads(buffers.convolve(lin, qkv, self.conv1d.weight))
+        q, k, v = self._split_heads(buffers.convolve(lin, qkv, self.conv1d.weight, round_sum=self._round_conv_sum))
         beta, g = self._gates(a, b)
         core = buffers.core_and_capture(lin, q, k, v, g, beta, buffers.compose(lin),
-                                         _fla_chunk is not None, _chunk_gated_delta_rule)
+                                         _fla_chunk is not None, self._torch_chunk_rule)
         core = core.reshape(length, self.num_v_heads, self.head_v_dim)
         core = self.norm.forward(core, z.reshape(length, self.num_v_heads, self.head_v_dim))
-        return self.out_proj.forward(core.reshape(length, self.value_dim))
+        return self._project_prefill_output(core.reshape(length, self.value_dim))
 
     def _forward_ar_prefill_one(self, x, ar, w: int, prior_conv, initial_state) -> torch.Tensor:
         """One request's prefill rows, reading/writing worker slot *w*."""
@@ -403,11 +414,11 @@ class Qwen3_5GatedDeltaNet(BaseOP):
         if prior_conv is not None:
             ctx_tail = prior_conv[w : w + 1, :, -(k - 1) :]  # (1, conv_dim, k-1)
             full_input = torch.cat([ctx_tail, conv_in], dim=-1)  # (1, conv_dim, k-1+L)
-            conv_out = _prefill_conv_silu(full_input, self.conv1d.weight, padding=k - 1)
+            conv_out = self._conv_prefill(full_input, self.conv1d.weight, padding=k - 1)
             qkv2 = conv_out[..., k - 1 : k - 1 + length]
             new_conv_state = full_input[..., -k:]
         else:
-            qkv2 = _prefill_conv_silu(conv_in, self.conv1d.weight, padding=k - 1)[
+            qkv2 = self._conv_prefill(conv_in, self.conv1d.weight, padding=k - 1)[
                 ..., :length
             ]
             pad = k - length
@@ -423,6 +434,8 @@ class Qwen3_5GatedDeltaNet(BaseOP):
             g.unsqueeze(0),
             beta.unsqueeze(0),
             initial_state=None if initial_state is None else initial_state[w : w + 1],
+            torch_rule=self._torch_chunk_rule,
+            short_shared_prefill=x.shape[0] <= 64,
         )
 
         ar.capture_token_affines(
@@ -455,7 +468,7 @@ class Qwen3_5GatedDeltaNet(BaseOP):
             prior_conv = torch.zeros(n, self.conv_dim, k, device=x.device, dtype=qkv.dtype)
         conv_in = torch.cat([prior_conv, qkv.unsqueeze(-1)], dim=-1)  # (W, conv_dim, k+1)
         new_conv_state = conv_in[..., -k:]
-        qkv2 = _decode_conv_silu(conv_in, self.conv1d.weight)  # (W, conv_dim)
+        qkv2 = self._conv_decode(conv_in, self.conv1d.weight)  # (W, conv_dim)
 
         q, kk, v = self._split_heads(qkv2)  # (W, num_v_heads, d)
         beta, g = self._gates(a, b)
@@ -471,7 +484,7 @@ class Qwen3_5GatedDeltaNet(BaseOP):
                 device=x.device,
                 dtype=getattr(ar, 'state_dtype', torch.float32),
             )
-        core, _ = _recurrent_delta(
+        core, _ = self._recurrent(
             q.unsqueeze(1),
             kk.unsqueeze(1),
             v.unsqueeze(1),
@@ -511,7 +524,7 @@ class Qwen3_5GatedDeltaNet(BaseOP):
             b = self.in_proj_b.forward(seg)
 
             conv_in = qkv.transpose(0, 1).unsqueeze(0)  # (1, conv_dim, L)
-            conv_out = _prefill_conv_silu(conv_in, self.conv1d.weight, padding=k - 1)[
+            conv_out = self._conv_prefill(conv_in, self.conv1d.weight, padding=k - 1)[
                 ..., :length
             ]
             qkv = conv_out.squeeze(0).transpose(0, 1)  # (L, conv_dim)
@@ -524,7 +537,8 @@ class Qwen3_5GatedDeltaNet(BaseOP):
             q, kk, v = self._split_heads(qkv)
             beta, g = self._gates(a, b)
             core, rec_state = _chunk_delta(
-                q.unsqueeze(0), kk.unsqueeze(0), v.unsqueeze(0), g.unsqueeze(0), beta.unsqueeze(0)
+                q.unsqueeze(0), kk.unsqueeze(0), v.unsqueeze(0), g.unsqueeze(0), beta.unsqueeze(0),
+                torch_rule=self._torch_chunk_rule,
             )
             gdn.recurrent_state[self._lin_idx, req.table_idx] = rec_state.squeeze(0).float()
 
@@ -550,12 +564,12 @@ class Qwen3_5GatedDeltaNet(BaseOP):
         conv_state = gdn.conv_state[self._lin_idx, table_idx]  # (N, conv_dim, k)
         conv_in = torch.cat([conv_state, qkv.unsqueeze(-1)], dim=-1)  # (N, conv_dim, k+1)
         gdn.conv_state[self._lin_idx, table_idx] = conv_in[..., -self.conv_kernel :]
-        qkv = _decode_conv_silu(conv_in, self.conv1d.weight)  # (N, conv_dim)
+        qkv = self._conv_decode(conv_in, self.conv1d.weight)  # (N, conv_dim)
 
         q, kk, v = self._split_heads(qkv)
         beta, g = self._gates(a, b)
         rec_state = gdn.recurrent_state[self._lin_idx, table_idx]  # (N, num_v_heads, Dk, Dv)
-        core, new_state = _recurrent_delta(
+        core, new_state = self._recurrent(
             q.unsqueeze(1),
             kk.unsqueeze(1),
             v.unsqueeze(1),

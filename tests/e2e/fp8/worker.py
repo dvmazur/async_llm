@@ -28,6 +28,9 @@ def install_sglang_observer():
     def observed(self,batch,*args,**kwargs):
         result=original(self,batch,*args,**kwargs)
         if AUDIT['active']:
+            if (AUDIT.get('prompt_length') and batch.forward_mode.is_extend()
+                    and int(batch.seq_lens[0]) < AUDIT['prompt_length']):
+                return result  # intermediate chunk, no token emitted
             logits=result.logits_output.next_token_logits
             assert batch.batch_size==1
             i=len(AUDIT['logits'])
@@ -37,9 +40,9 @@ def install_sglang_observer():
                 logits.fill_(-float('inf'))
                 logits[0,AUDIT['teacher'][i]]=0
         return result
-    def control(self,teacher=None,path=None):
+    def control(self,teacher=None,path=None,prompt_length=None):
         if path is None:
-            AUDIT.update(active=True,teacher=teacher,logits=[],modes=[])
+            AUDIT.update(active=True,teacher=teacher,logits=[],modes=[],prompt_length=prompt_length)
         else:
             AUDIT['active']=False
             torch.save(torch.stack(AUDIT['logits']),path)

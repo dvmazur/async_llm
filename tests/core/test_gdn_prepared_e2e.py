@@ -116,7 +116,8 @@ def _exercise_history(runtime, record_property, *, batched_prefill, align_prior=
             # A/B changed from a FP32 token scan to BF16 FLA by design; do not
             # hide that difference by inflating the old FP32-state tolerance.
             assert not torch.cuda.is_current_stream_capturing()
-            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+            reference_rule = fused_recurrent_gated_delta_rule if buffers.rows <= 64 else chunk_gated_delta_rule
             boundaries = buffers.cu.tolist()
             for w, target in enumerate(buffers._current[0]):
                 begin, end = boundaries[w:w+2]
@@ -126,7 +127,7 @@ def _exercise_history(runtime, record_property, *, batched_prefill, align_prior=
                 state = torch.cat([initial[w:w+1], a.transpose(-1, -2), b.transpose(-1, -2)], -1)
                 val = v[None, begin:end]
                 values = torch.cat([val, val.new_zeros(1, end-begin, buffers.h, buffers.dk), val], -1)
-                _, final = chunk_gated_delta_rule(q[None, begin:end], k[None, begin:end], values,
+                _, final = reference_rule(q[None, begin:end], k[None, begin:end], values,
                     g=g[None, begin:end], beta=beta[None, begin:end].float(), initial_state=state,
                     output_final_state=True, use_qk_l2norm_in_kernel=True)
                 expected_affines[id(target), layer] = (

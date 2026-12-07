@@ -60,9 +60,9 @@ class GDNPrefillBuffers(GDNDecodeBuffers):
             self._current[-1].append(host)
             self.chunk_indices[:len(chunks)].copy_(host, non_blocking=True)
 
-    def convolve(self, layer, qkv, weight):
+    def convolve(self, layer, qkv, weight, *, round_sum=False):
         return prefill_conv(qkv, weight, self.read_ptrs[layer], self.write_ptrs[layer],
-                            self.cu, self.row_worker, self.row_local, self.conv_output)
+                            self.cu, self.row_worker, self.row_local, self.conv_output, round_sum=round_sum)
 
     def core_and_capture(self, layer, q, k, v, g, beta, initial, use_fla, torch_chunk):
         if not use_fla:
@@ -78,9 +78,22 @@ class GDNPrefillBuffers(GDNDecodeBuffers):
         # accumulation is FP32; final A/B use the configured state storage dtype.
         # This changes capture numerics from
         # the old FP32 token scan; external model parity is the quality gate.
-        out, final = chunk_gdn(q[None], k[None], self.joint_values, g[None], beta[None],
-                               self.joint_initial, self.cu, self.chunk_indices,
-                               self.chunk_offsets, output_final_state=True, skip_empty_states=True)
+        if self.rows <= 64:
+            from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+
+            # FLA's short-sequence inference path keeps the recurrence in FP32.
+            # Using the static row capacity also works during CUDA graph replay.
+            out, final = fused_recurrent_gated_delta_rule(
+                q[None], k[None], self.joint_values, g=g[None], beta=beta[None],
+                initial_state=self.joint_initial, cu_seqlens=self.cu,
+                output_final_state=True, use_qk_l2norm_in_kernel=True)
+            final = final.to(self.state_dtype)
+            padding = torch.arange(self.rows, device=q.device) >= self.cu[-1]
+            out = out[..., :self.dv].masked_fill(padding[None, :, None, None], 0)
+        else:
+            out, final = chunk_gdn(q[None], k[None], self.joint_values, g[None], beta[None],
+                                   self.joint_initial, self.cu, self.chunk_indices,
+                                   self.chunk_offsets, output_final_state=True, skip_empty_states=True)
         store_affines(self.write_ptrs[layer], final, self.dv)
         return out[0, ..., :self.dv].contiguous()
 

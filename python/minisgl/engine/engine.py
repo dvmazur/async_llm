@@ -166,8 +166,10 @@ class Engine:
                 for k, v in self.model.state_dict().items()
             }
         else:
+            # Keep Flash-Next's n-gram hash multipliers and table offsets as integers.
+            # Casting them to BF16 can round them and select the wrong embedding row.
             return {
-                k: (v if v.dtype == torch.float8_e4m3fn else
+                k: (v if v.dtype == torch.float8_e4m3fn or not v.is_floating_point() else
                     v.float() if config.quantization == "fp8" and k.endswith("_scale_inv")
                     else v.to(self.dtype))
                 for k, v in load_weight(config.model_path, self.device,
@@ -185,6 +187,9 @@ class Engine:
             * self.dtype.itemsize
             * config.model_config.num_kv_layers
         )
+        if config.model_config.qwen4_text is not None:
+            from minisgl.kvcache.qsa_pool import extra_bytes_per_token
+            cache_per_page += config.page_size * extra_bytes_per_token(config.model_config, self.dtype)
         num_pages = config.num_page_override
         if num_pages is None:
             model_memory = old_free_memory - new_free_memory

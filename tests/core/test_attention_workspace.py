@@ -92,11 +92,14 @@ def test_large_decode_catalogue_plans_and_replays(heads, kv_heads, dim, with_pre
     if with_prefill:
         profiles.append(SharedPrefillAttentionBuffers(attention, 4, 3, 128, 256, slots[:4]))
     requirements = [r for p in profiles for r in p.workspace_requirements()]
-    if heads // kv_heads >= 4:
-        assert requirements[0][1] > 128 * 1024 * 1024  # Original 128MiB fails here.
+    # FlashInfer's size estimate varies by GPU and release. Exercise growth
+    # even when the production 128 MiB initial arena fits this catalogue.
+    required = max(r[1] for r in requirements)
+    if required:
+        attention._workspace = attention._workspace[:required - 1]
     attention.prepare_workspace(profiles)
     workspace = attention._workspace
-    assert workspace.numel() >= max(r[1] for r in requirements)
+    assert workspace.numel() >= required
     # Exercise sparse active requests but all 1024 fixed slots in the planner.
     def plan(length):
         pages = list(range((length + page - 1) // page))

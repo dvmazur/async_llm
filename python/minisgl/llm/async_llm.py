@@ -84,6 +84,7 @@ class AsyncLLM:
         engine: "Engine | None" = None,
         async_engine: Optional[AsyncCacheEngine] = None,
         dtype: torch.dtype = torch.bfloat16,
+        trust_remote_code: bool = False,
         **engine_kwargs,
     ):
         self._owns_engine = False
@@ -107,10 +108,10 @@ class AsyncLLM:
         self.processor = self.tokenizer = None
         if model_path is not None:
             if engine.config.model_config.is_multimodal:
-                self.processor = load_processor(model_path)
+                self.processor = load_processor(model_path, trust_remote_code=trust_remote_code)
                 self.tokenizer = self.processor.tokenizer
             else:
-                self.tokenizer = load_tokenizer(model_path)
+                self.tokenizer = load_tokenizer(model_path, trust_remote_code=trust_remote_code)
 
         self._loop_task: Optional[asyncio.Task] = None
         self._work_event = asyncio.Event()

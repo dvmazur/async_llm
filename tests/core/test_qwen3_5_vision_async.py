@@ -1,10 +1,8 @@
 """Test Qwen3_5 async engine (shared-cache) with an image in the prompt.
 
-Gated on a GPU and on ``Qwen/Qwen3.5-0.8B`` being loadable through
-``transformers``.  The HF ground truth (prompts, a greedy continuation, and
-last-token logits) is computed in-process in fp32 on CUDA if available (else
-CPU) before the engine initializes its KV pool -- the reference model is then
-freed -- and compared against:
+Gated on a GPU and the Qwen3.5-0.8B checkpoint. Greedy generation compares
+BF16 engines token for token. The FP32 HF model checks the score of every
+chosen token on the same history and supplies the reference logits.
 
   - single-worker AR over an image prompt greedy-matches HF ``generate``;
   - a 2-worker (thinker/writer-style) group over the image prompt decodes coherent, distinct streams;
@@ -39,13 +37,25 @@ _MODEL_ID = "Qwen/Qwen3.5-0.8B"
 _GREEDY_TOKENS = 10
 
 
+def _check_greedy_scores(fp32_model, inputs, tokens):
+    output = fp32_model(**inputs, use_cache=True, logits_to_keep=1)
+    for i, token in enumerate(tokens):
+        scores = output.logits[0, -1]
+        best = scores.max()
+        rounded = best.to(torch.bfloat16)
+        spacing = torch.nextafter(rounded, torch.full_like(rounded, torch.inf)).float() - rounded.float()
+        assert best - scores[token] <= spacing, f"BF16 choice at step {i} exceeds one BF16 ULP of the FP32 maximum"
+        if i + 1 < len(tokens):
+            output = fp32_model(input_ids=token.view(1, 1), past_key_values=output.past_key_values,
+                                use_cache=True, logits_to_keep=1)
+
+
 @functools.lru_cache(maxsize=1)
 def _make_hf_reference():
     """HF ground truth: one- and two-image prompts, a greedy continuation of the
     single-image prompt, HF's last-token logits for the two-image prompt and incremental encoding.
 
-    Returns CPU tensors; the reference model is released before we return so its
-    fp32 weights are not resident when the engine sizes its KV pool.
+    The engine has already sized its KV pool when this fixture runs.
     """
     model, processor = _make_hf_model()
     one, two = _make_hf_inputs(processor, 1), _make_hf_inputs(processor, 2)
@@ -56,7 +66,9 @@ def _make_hf_reference():
     follow_up_2 = _make_hf_inputs(processor, 1, text="What is the difference?", add_generation_prompt=True)
     follow_up_1.pop("attention_mask"); follow_up_2.pop("attention_mask")  # attention_mask confuses HF with cache
     with torch.no_grad():
-        greedy = model.generate(**one.to(_DEVICE), max_new_tokens=_GREEDY_TOKENS, do_sample=False)
+        bf16_model, _ = _make_hf_model(torch.bfloat16)
+        greedy = bf16_model.generate(**one.to(_DEVICE), max_new_tokens=_GREEDY_TOKENS, do_sample=False)
+        _check_greedy_scores(model, one, greedy[0, one["input_ids"].shape[-1]:])
         last_logits_two_images = model(**two.to(_DEVICE)).logits[0, -1].float().cpu()
 
         # incremental conditional forward testing scenario: image+text -> text-only -> another image+text
@@ -89,6 +101,11 @@ def _build_async_engine():
     return llm, engine, session, ref, config
 
 
+@pytest.fixture
+def vision_engine():
+    return _build_async_engine()
+
+
 def _make_synthetic_image_block(config, h: int, w: int, seed: int):
     """Synthetic image block ids/pixel_values/grid/mRoPE (no PIL/processor), shaped
     as the vision tower expects; different (h, w) -> different grid + mRoPE span."""
@@ -109,8 +126,8 @@ def _make_synthetic_image_block(config, h: int, w: int, seed: int):
     return ids, pixel_values, grid, mm_token_type_ids
 
 
-def test_ar_image_single_worker_matches_hf_greedy():
-    _, engine, session, ref, mc = _build_async_engine()
+def test_ar_image_single_worker_matches_hf_greedy(vision_engine):
+    _, engine, session, ref, mc = vision_engine
     input_ids = ref["one"]["input_ids"][0].to(torch.int32)
     mm_token_type_ids = ref["one"]["mm_token_type_ids"][0]
     pixel_values = ref["one"]["pixel_values"].float()
@@ -132,11 +149,11 @@ def test_ar_image_single_worker_matches_hf_greedy():
     assert ar_greedy_ids == hf_greedy_ids, f"AR {ar_greedy_ids}\nHF {hf_greedy_ids}"
 
 
-def test_ar_image_decode_into_image_block_matches_hf_greedy():
+def test_ar_image_decode_into_image_block_matches_hf_greedy(vision_engine):
     """Same greedy continuation, but decoding *into* the image block itself: the
     block's mRoPE span (compressed by the image, so != num_tokens) has to advance
     by one per decoded token, or every step would rotate at the same position."""
-    _, engine, session, ref, mc = _build_async_engine()
+    _, engine, session, ref, mc = vision_engine
     prompt = session.create_block()
     first = int(session.prefill_block(
         prompt, ref["one"]["input_ids"][0].to(torch.int32),
@@ -156,8 +173,8 @@ def test_ar_image_decode_into_image_block_matches_hf_greedy():
     assert prompt.mrope_span == span_after_prefill + len(ref["greedy_ids"]) - 1
 
 
-def test_ar_image_two_workers_decode():
-    _, engine, session, ref, mc = _build_async_engine()
+def test_ar_image_two_workers_decode(vision_engine):
+    _, engine, session, ref, mc = vision_engine
     input_ids = ref["one"]["input_ids"][0].to(torch.int32)
     mm_token_type_ids = ref["one"]["mm_token_type_ids"][0]
     pixel_values = ref["one"]["pixel_values"].float()
@@ -175,11 +192,11 @@ def test_ar_image_two_workers_decode():
     assert w1.num_tokens == 8 and w2.num_tokens == 8
 
 
-def test_repeated_block_prefill_equals_fresh_prefill():
+def test_repeated_block_prefill_equals_fresh_prefill(vision_engine):
     """Prefill after clear must reproduce a fresh prefill
     of the same content bit-for-bit, including a *different* image size (changing
     token count + mRoPE span).  This is the updatable-image-in-context hook."""
-    _, engine, session, ref, mc = _build_async_engine()
+    _, engine, session, ref, mc = vision_engine
     ids_a, pv_a, grid_a, mm_a = _make_synthetic_image_block(mc, 8, 8, seed=1)
     ids_b, pv_b, grid_b, mm_b = _make_synthetic_image_block(mc, 12, 8, seed=2)  # different grid
 
@@ -203,13 +220,13 @@ def test_repeated_block_prefill_equals_fresh_prefill():
     assert torch.allclose(lr, lf, atol=1e-4), f"max|Δ|={ (lr - lf).abs().max().item() }"
 
 
-def test_prefill_batch_with_images_matches_serialized():
+def test_prefill_batch_with_images_matches_serialized(vision_engine):
     """Batched prefill carrying images: the vision tower runs once over the whole
     batch and each request must still land exactly where its own forward would —
     same logits, same token count, same (image-compressed) mRoPE span."""
     from minisgl.shared_cache import PrefillJob
 
-    _, engine, session, ref, mc = _build_async_engine()
+    _, engine, session, ref, mc = vision_engine
     ids_a, pv_a, grid_a, mm_a = _make_synthetic_image_block(mc, 8, 8, seed=1)
     ids_b, pv_b, grid_b, mm_b = _make_synthetic_image_block(mc, 12, 8, seed=2)
     text_ids = torch.tensor([11, 12, 13, 14], dtype=torch.int32)  # text-only request
@@ -253,10 +270,10 @@ def test_prefill_batch_with_images_matches_serialized():
           exact=False, label="two images + text")
 
 
-def test_two_image_prefill_matches_hf():
+def test_two_image_prefill_matches_hf(vision_engine):
     """A prompt with TWO images prefills to the same next-token as HF (multi-image
     path: get_rope_index over 2 grids + vision tower over 2 images + scatter)."""
-    llm, engine, session, ref, mc = _build_async_engine()
+    llm, engine, session, ref, mc = vision_engine
     ids = ref["two"]["input_ids"][0].to(torch.int32)
     mm_token_type_ids = ref["two"]["mm_token_type_ids"][0]
     pv = ref["two"]["pixel_values"].float()
@@ -272,9 +289,9 @@ def test_two_image_prefill_matches_hf():
     assert F.cosine_similarity(logits, hf, dim=0).item() > 0.99
 
 
-def test_contextual_image_prefill_matches_hf():
+def test_contextual_image_prefill_matches_hf(vision_engine):
     """Encode several conversation turns in consecutive blocks and via append, check against incremental HF forward"""
-    llm, engine, session, ref, mc = _build_async_engine()
+    llm, engine, session, ref, mc = vision_engine
     async def _compute_logits():
         # stage 0: encode the common prompt; it is not tested directly, but it affects all subsequent checkpoints
         block_A, block_B, block_C, block_D = await asyncio.gather(*(llm.create_block() for _ in range(4)))

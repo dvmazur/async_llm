@@ -273,11 +273,13 @@ class SharedCacheAttention:
             idx = slice(offset, length, 3)
             freqs[..., idx] = freqs3[dim][..., idx]
         emb = torch.cat((freqs, freqs), dim=-1)  # (N, rotary_dim)
-        cos = emb.cos().to(x.dtype)[:, None, :]
-        sin = emb.sin().to(x.dtype)[:, None, :]
+        # Rebased keys and segment-relative queries can take different rotation
+        # paths. Round only the rotated result when storing it in BF16.
+        cos = emb.cos()[:, None, :]
+        sin = emb.sin()[:, None, :]
         x_rot, x_pass = x[..., : self.rotary_dim], x[..., self.rotary_dim :]
         x_rot = x_rot * cos + _rotate_half_last(x_rot) * sin
-        return torch.cat([x_rot, x_pass], dim=-1)
+        return torch.cat([x_rot.to(x.dtype), x_pass], dim=-1)
 
     def prepare(
         self,
