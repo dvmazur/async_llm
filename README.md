@@ -154,9 +154,25 @@ without Nav2 or candidate waypoints, is described in
 Completed direct-command trials and their comparison with both waypoint methods
 are summarized in [direct command results](robot_sim/DIRECT_COMMAND_EXPERIMENT_RESULTS.md).
 
-To run the physical rover, see the [launcher guide](robot_sim/LIVE_ROVER_START.md)
-and the [H100 setup notes](robot_sim/LIVE_H100.md). The launcher is available
-at `robot_sim/scripts/rover-qwen.sh`.
+### Physical rover
+
+Run the launcher from the repository root on the Mac that can SSH to the rover
+and the inference server. The first check uses the real sensors and Qwen with
+motor output disabled.
+
+```bash
+./robot_sim/scripts/rover-qwen.sh start --server h100 --rover 80 --model 27b \
+  --strategy 5 --trajectory-steps 5 --task "Find a box." --duration 180 --dry-run
+```
+
+Strategy 5 plans ahead while the rover executes its current trajectory and
+checks the prepared plan against fresh observations before it can continue.
+It requires the H100 profile. That profile uses one GPU for 27B and 35B, and
+two for 122B. The legacy profile uses two RTX 3090s for 27B.
+
+The [launcher guide](robot_sim/LIVE_ROVER_START.md) covers strategies 1–5, model
+and GPU selection, live view, timing traces and the Strategy 5 experiment flags.
+See the [H100 setup notes](robot_sim/LIVE_H100.md) for GPU and model service details.
 
 See [robot_sim/DEPLOYMENT.md](robot_sim/DEPLOYMENT.md) for the double_p environment and server setup,
 [robot_sim/ROVER.md](robot_sim/ROVER.md) for the robot, and [robot_sim/MAPPING.md](robot_sim/MAPPING.md) for SLAM.

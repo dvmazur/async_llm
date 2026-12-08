@@ -31,7 +31,6 @@ htmlcov/
 
 # Logs, profiling captures and model weights
 *.log
-*.jsonl
 *.nsys-rep
 *.ncu-rep
 *.safetensors
@@ -45,9 +44,14 @@ htmlcov/
 /_vizdoom.ini
 /_vizdoom/
 
-# Rover runtime, generated results, recordings and local launcher backups
+# Rover settings, model caches, run journals and recordings
+/.runtime/
+/checkpoints/
 /robot_sim/.runtime/
 /robot_sim/results/
+/robot_sim/checkpoints/
+/rover-qwen-run-*/
+/robot_sim/rover-qwen-run-*/
 /robot_sim/scripts/rover-qwen.sh.before-*
 *.mcap
 *.bag

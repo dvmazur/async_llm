@@ -5,6 +5,11 @@ server_profile=legacy
 gpu_request=auto
 model_choice=27b
 ssh_opts=(-o IPQoS=none -o ConnectionAttempts=3 -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=2 -o ServerAliveCountMax=2)
+# The inference tunnel is separate from the rover's fast motion watchdog.
+# A short WAN pause should not tear down all model sockets on the Mac.
+model_ssh_opts=(-o IPQoS=none -o BatchMode=yes -o ConnectTimeout=15
+                -o ServerAliveInterval=10 -o ServerAliveCountMax=3
+                -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes)
 
 # Reuse one owned server transport across recursive prepare/deploy/run calls.
 init_server_transport() {
@@ -61,7 +66,7 @@ Use --rover 80 or --rover 107 before or after the command (default: 80).
 --server h100 selects the H100 server (one GPU for 27b/35b, two for 122b); legacy (default) keeps the two-3090 server.
 --gpu auto (default), 0 or 1 selects an eligible H100. Sharing requires explicit server authorization; other jobs are never stopped.
 --model 27b (default): Qwen3.8-27B-FP8; 35b: Qwen3.6-35B-A3B-FP8; 122b: Qwen3.5-122B-A10B-FP8.
-122b requires --server h100 and two idle H100 GPUs; --gpu auto or 0 selects the pair.
+122b requires --server h100 and >=70000 MiB free on each H100; --gpu auto or 0 selects the pair. Sharing follows the server configuration.
 Switching unloads our previous model; active runs must finish before switching.
 Both profiles use lidar odometry without IMU by default; --imu explicitly requires verified IMU.
 Live view: rover 80 at http://127.0.0.1:18770, rover 107 at http://127.0.0.1:18771.
@@ -433,11 +438,14 @@ if [[ $mode == run ]]; then
 fi
 
 init_server_transport
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/rbm-qwen.XXXXXX")
+# Use a short path for the UNIX-domain listener on macOS.
+scratch=$(mktemp -d /tmp/rbm-qwen.XXXXXX)
 fixture_job=
 lease_job=
 link_job=
+model_watch_job=
 cleanup() {
+    if [[ -n $model_watch_job ]]; then kill "$model_watch_job" 2>/dev/null || true; fi
     if [[ -n $lease_job ]]; then kill "$lease_job" 2>/dev/null || true; fi
     cleanup_server_transport
     if [[ -n $link_job ]]; then kill "$link_job" 2>/dev/null || true; fi
@@ -476,26 +484,31 @@ if [[ $mode == smoke ]]; then
         cat "$scratch/fixture.log" >&2
         exit 1
     fi
-else
-    model_target="$scratch/model.sock"
-    server_ssh -fNT -o ExitOnForwardFailure=yes \
-        -L "$model_target:127.0.0.1:$port" "$server"
 fi
 if [[ $mode == smoke ]]; then model_target="127.0.0.1:$port"; fi
 
 forward_link=()
 if [[ $mode == run ]]; then
+    model_target="$scratch/model.sock"
     mkfifo "$scratch/lease-input"
     exec 3<>"$scratch/lease-input"
-    ssh "${ssh_opts[@]}" -o ControlMaster=auto -o ControlPersist=yes -S "$ROVER_QWEN_SERVER_CONTROL" -T "$server" "cd '$repo' && python3 robot_sim/scripts/rover_model_lease.py --model $model_choice" \
+    # Keep the listener and the server-side model lease on the same owned SSH
+    # process so both close together when the inference transport fails.
+    command ssh "${model_ssh_opts[@]}" -T -L "$model_target:127.0.0.1:$port" "$server" \
+        "cd '$repo' && python3 robot_sim/scripts/rover_model_lease.py --model $model_choice" \
         < "$scratch/lease-input" 3>&- > "$scratch/lease.log" 2>&1 &
     lease_job=$!
-    for ((attempt=0; attempt<100; attempt++)); do
-        if grep -q '^MODEL LEASE READY' "$scratch/lease.log"; then break; fi
-        if ! kill -0 "$lease_job" 2>/dev/null; then cat "$scratch/lease.log" >&2; exit 1; fi
+    for ((attempt=0; attempt<260; attempt++)); do
+        if ! kill -0 "$lease_job" 2>/dev/null; then break; fi
+        if [[ -S $model_target ]] && grep -q '^MODEL LEASE READY$' "$scratch/lease.log"; then break; fi
         sleep .1
     done
-    if ! grep -q '^MODEL LEASE READY' "$scratch/lease.log"; then cat "$scratch/lease.log" >&2; exit 1; fi
+    if ! kill -0 "$lease_job" 2>/dev/null || [[ ! -S $model_target ]] ||
+            ! grep -q '^MODEL LEASE READY$' "$scratch/lease.log"; then
+        echo 'Не удалось открыть SSH-канал к модели на сервере.' >&2
+        cat "$scratch/lease.log" >&2
+        exit 1
+    fi
     extra+=(--expected-model "$model_choice")
     link_socket="/dev/shm/rbm-link-$run_id.sock"
     server_ssh "$server" "cd '$repo' && cat robot_sim/candidate_nav/live_link.py" > "$scratch/link.py"
@@ -510,6 +523,15 @@ if [[ $mode == run ]]; then
     link_port=$(cat "$scratch/link-ready")
     forward_link=(-R "$link_socket:127.0.0.1:$link_port")
     extra+=(--link-socket "$link_socket" --link-token "$run_id")
+    (
+        while kill -0 "$lease_job" 2>/dev/null; do sleep .25; done
+        # Revoke the Mac motion heartbeat through the existing rover watchdog.
+        # Do not replay outstanding model requests or resume motor commands.
+        kill "$link_job" 2>/dev/null || true
+        echo 'SSH-канал Mac → сервер Qwen оборвался. Разрешение на движение отозвано.' >&2
+        cat "$scratch/lease.log" >&2
+    ) 3>&- &
+    model_watch_job=$!
 fi
 if [[ -n $strategy ]]; then
     extra+=(--strategy "$strategy")
@@ -534,6 +556,11 @@ ssh "${ssh_opts[@]}" ${tty[@]+"${tty[@]}"} -o ExitOnForwardFailure=yes \
     -R "$socket_path:$model_target" ${forward_link[@]+"${forward_link[@]}"} "$rover" \
     "$check_host trap 'rm -f $socket_path ${link_socket:-}' EXIT; $command" || run_status=$?
 if ((run_status != 0)); then
+    if [[ -n $lease_job ]] && ! kill -0 "$lease_job" 2>/dev/null; then
+        ssh_log=$(mktemp /tmp/rover-qwen-model-ssh.XXXXXX)
+        cp "$scratch/lease.log" "$ssh_log"
+        echo "Журнал SSH-канала модели на Mac: $ssh_log" >&2
+    fi
     echo "Сеанс завершился с кодом $run_status. Проверь сообщение результата или ошибки выше." >&2
     echo "Журналы на ровере внутри контейнера ros: $output" >&2
     exit "$run_status"

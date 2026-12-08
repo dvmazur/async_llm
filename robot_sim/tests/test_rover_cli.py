@@ -14,7 +14,7 @@ class RoverRoutingTests(unittest.TestCase):
             root=Path(folder);bin_dir=root/'bin';bin_dir.mkdir();log=root/'calls.jsonl'
             ssh=bin_dir/'ssh'
             ssh.write_text('''#!/usr/bin/env python3
-import json,os,sys
+import json,os,socket,sys
 from pathlib import Path
 with open(os.environ['ROVER_CLI_CALLS'],'a') as f:f.write(json.dumps(sys.argv[1:])+'\\n')
 cmd=sys.argv[-1]
@@ -27,10 +27,16 @@ if os.environ.get('ROVER_CLI_FAIL')=='retry_handshake' and 'h100' in sys.argv:
   ready.touch()
 if 'h100'  in sys.argv and '-O' not in sys.argv:
  failure=os.environ.get('ROVER_CLI_FAIL')
- if failure=='banner' or (failure=='tunnel' and '-fNT' in sys.argv):
+ if failure=='banner' or (failure=='tunnel' and 'rover_model_lease.py' in cmd):
   print('Connection timed out during banner exchange',file=sys.stderr);sys.exit(255)
 if 'rover_model_lease.py' in cmd:
- print('MODEL LEASE READY',flush=True);sys.stdin.read();sys.exit(0)
+ listener=Path(sys.argv[sys.argv.index('-L')+1].split(':',1)[0])
+ with socket.socket(socket.AF_UNIX) as sock:
+  sock.bind(str(listener))
+  sock.listen()
+  print('MODEL LEASE READY',flush=True)
+  sys.stdin.read()
+ sys.exit(0)
 if 'rover_live_bundle.sh' in cmd:
  if os.environ.get('ROVER_CLI_FAIL')=='archive':print('not an archive');sys.exit(0)
  import tarfile
@@ -181,12 +187,18 @@ elif 'cat robot_sim/candidate_nav/live_link.py' in cmd:
     def test_server_transport_reused_and_only_owner_closes_it(self):
         result,calls=self.invoke(['start','--server','h100','--rover','107','--strategy','4','--task','Stop','--dry-run'])
         self.assertEqual(result.returncode,0,result.stderr)
-        server=[row for row in calls if 'h100' in row]
+        server=[row for row in calls if 'h100' in row and '-S' in row]
         paths={row[row.index('-S')+1] for row in server}
         self.assertEqual(len(paths),1)
         self.assertEqual(sum('-O' in row and 'exit' in row for row in server),1)
         self.assertTrue(all('ControlMaster=auto' in row and 'IPQoS=none' in row for row in server))
         self.assertFalse(Path(next(iter(paths))).parent.exists())
+        lease = next(row for row in calls if 'rover_model_lease.py' in row[-1])
+        self.assertIn('ControlMaster=no', lease)
+        self.assertIn('ControlPath=none', lease)
+        model_socket = Path(lease[lease.index('-L') + 1].split(':', 1)[0])
+        self.assertEqual(model_socket.name, 'model.sock')
+        self.assertFalse(model_socket.parent.exists())
     def test_archive_or_banner_failure_never_installs_or_starts_agent(self):
         for failure in ('archive','banner'):
             result,calls=self.invoke(['start','--server','h100','--rover','107','--strategy','4','--task','Stop','--dry-run'],fail=failure)
