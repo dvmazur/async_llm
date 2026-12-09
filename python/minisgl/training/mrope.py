@@ -15,17 +15,17 @@ def rotate(
     if positions.ndim == 2:
         if mrope_section is None:
             raise ValueError("Three-axis positions require an mRoPE model")
-        frequencies = positions.float()[..., None] * inv_freq.float()
-        # Keep the interleaved frequency assignment free of strided writes:
-        # fusing those writes with gather/RoPE miscompiles in the pinned Torch.
-        frequency_index = torch.arange(inv_freq.numel(), device=positions.device)
-        use_axis_1 = (frequency_index % 3 == 1) & (frequency_index < mrope_section[1] * 3)
-        use_axis_2 = (frequency_index % 3 == 2) & (frequency_index < mrope_section[2] * 3)
-        angles = torch.where(
-            use_axis_1,
-            frequencies[:, 1],
-            torch.where(use_axis_2, frequencies[:, 2], frequencies[:, 0]),
+        # Keep the static axis map out of fused CUDA integer arithmetic: the
+        # pinned compiler can select the wrong axis in the second rotary half.
+        axes = torch.tensor(
+            [
+                i % 3 if i % 3 and i < mrope_section[i % 3] * 3 else 0
+                for i in range(inv_freq.numel())
+            ],
+            dtype=torch.long,
+            device=positions.device,
         )
+        angles = positions.float()[:, axes] * inv_freq.float()
     else:
         angles = positions.float()[:, None] * inv_freq.float()[None, :]
     cos, sin = angles.cos()[:, None, :], angles.sin()[:, None, :]
