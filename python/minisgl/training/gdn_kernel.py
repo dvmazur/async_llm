@@ -167,12 +167,21 @@ LAUNCH_SM90: dict[str, tuple[str, int, int]] = {
 
 EXACT = {"prepare": "gram", "read_query": "grad_score", "columns_backward": "grad_tail"}
 SPLIT = frozenset(EXACT)
-DOTS = (
-    SPLIT
-    | set(EXACT.values())
-    | {"states", "read", "read_state", "states_backward", "prepare_backward", "rescan", "scores"}
-)
-DOT_PRECISIONS = frozenset({"ieee", "tf32x3", "tf32", "bf16x6", "bf16x3", "bf16"})
+BACKWARD = {"states": "rescan", "read": "scores"}
+ROLES = (*LAUNCH, *EXACT.values(), *BACKWARD.values())
+PRECISIONS: dict[str, dict[str, str]] = {
+    "default": {},
+    "tf32": dict.fromkeys(ROLES, "tf32"),
+    "bf16": dict.fromkeys(ROLES, "bf16"),
+    "mixed": dict.fromkeys(ROLES, "tf32")
+    | dict.fromkeys(
+        ("scores", "read_state", "read_query", "columns_backward", "states_backward"), "bf16"
+    ),
+}
+
+
+def backward_dots(dots: Mapping[str, str]) -> dict[str, str]:
+    return {**dots, **{name: dots[role] for name, role in BACKWARD.items() if role in dots}}
 
 
 def _launch_table(device: torch.device) -> dict[str, tuple[str, int, int]]:
@@ -770,7 +779,7 @@ def chunk_scan(
     new = key.new_empty(slots, heads, columns, dtype=tape)
     narrow = any(x.dtype != torch.float32 for x in (key, w, u))
     if narrow and dots and dots.get("states", "").startswith("bf16"):
-        dots = None
+        dots = {**dots, "states": "tf32"}
     with torch.cuda.device(key.device):
         _chunk_states[(len(bounds) - 1, heads, tr.cdiv(columns, COLUMNS))](
             key,

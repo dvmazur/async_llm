@@ -43,6 +43,7 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         "gdn_cache_reused": args.gdn_cache_reused,
         "gdn_read_backend": args.gdn_read_backend,
         "gdn_tape_dtype": getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype),
+        "gdn_precision": getattr(args, "gdn_precision", Trace.gdn_precision),
     }
     _validate_replay_options(
         options["query_chunk_size"],
@@ -51,6 +52,7 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         options["gdn_read_backend"],
         options["attention_backend"],
         options["gdn_tape_dtype"],
+        options["gdn_precision"],
     )
     return options
 
@@ -359,6 +361,13 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         default=Trace.gdn_tape_dtype,
         help="Dtype of GDN core tensors saved for backward; bfloat16 needs the Triton backend",
     )
+    parser.add_argument(
+        "--gdn-precision",
+        choices=("default", "tf32", "bf16", "mixed"),
+        default=Trace.gdn_precision,
+        help="GDN core dot precision: default (FP32-accurate), single-pass tf32 or bf16, or mixed; "
+        "all but default need the Triton backend",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -405,6 +414,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("LoRA rank/alpha must be positive and dropout must be in [0, 1)")
     if args.gdn_tape_dtype != "float32" and args.gdn_read_backend != "triton":
         parser.error("--gdn-tape-dtype bfloat16 needs --gdn-read-backend triton")
+    if args.gdn_precision != "default" and args.gdn_read_backend != "triton":
+        parser.error("--gdn-precision other than default needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     train(args)
 
