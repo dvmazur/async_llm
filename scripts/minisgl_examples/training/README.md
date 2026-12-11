@@ -9,8 +9,10 @@ and differentiable replay; see the [training API](../../../python/minisgl/traini
 [Parallel thinking](parallel_thinking/README.md) trains on Alice/Bob cache sharing;
 [distillation](distillation/README.md) trains on an async-thoughts teacher. Both
 provide `record`, `train`, `verify`, and `run` commands in `demo.py`, with generation
-in `rollout.py`. After setting up the project environment, install the examples
-from the repository root:
+in `rollout.py`. [Doom Health Gathering](doom_health/README.md) fits a multimodal
+student on a recorded game and evaluates its actions in a fresh episode.
+
+After setting up the project environment, install the examples from the repository root:
 
 ```bash
 uv pip install -e './scripts[notebooks]'

@@ -13,12 +13,14 @@ from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from tests.core.test_training_attention_flash import interleaved_blocks_trace, tile_boundary_trace
 from tests.training.fixtures import cpu_profiling as cpu_profiling
+from tests.training.fixtures import cuda_delta_math as cuda_delta_math
 from tests.training.models import tiny_model
 from tests.training.workloads import (
     cache_image_trace,
     causal_trace,
     mutation_trace,
     repeated_view_trace,
+    single_image_trace,
 )
 
 
@@ -240,6 +242,38 @@ def cuda_device():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     return torch.device("cuda")
+
+
+@pytest.mark.parametrize("contiguous", [False, True])
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
+@pytest.mark.usefixtures("cuda_delta_math")
+def test_cuda_compiled_mrope_without_gradients(cuda_device, contiguous, mode):
+    replay = single_image_trace().to(
+        cuda_device,
+        attention_backend="torch_optimized",
+        query_chunk_size=3,
+        attention_checkpointing=False,
+    )
+    generator = torch.Generator().manual_seed(211)
+    values = tuple(
+        torch.randn(heads, replay.num_tokens, 16, generator=generator)
+        .to(cuda_device)
+        .transpose(0, 1)
+        for heads in (2, 1, 1)
+    )
+    if contiguous:
+        values = tuple(value.contiguous() for value in values)
+    values = tuple(value.requires_grad_() for value in values)
+    # Reuse the plan after compiling the grad-enabled path, as image replay does.
+    actual, expected, gradients, reference_gradients = compare(values, replay)
+    torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
+    for observed, wanted in zip(gradients, reference_gradients, strict=True):
+        torch.testing.assert_close(observed, wanted, atol=1e-5, rtol=2e-4)
+    inv_freq = 10000 ** (-torch.arange(0, 8, 2, device=cuda_device).float() / 8)
+    with mode():
+        actual = attention(*values, replay, inv_freq, 0.25, (2, 1, 1))
+    assert not actual.requires_grad
+    torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
