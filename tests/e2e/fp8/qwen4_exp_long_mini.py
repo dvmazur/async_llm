@@ -6,19 +6,18 @@ from unittest.mock import patch
 
 import torch
 
-from .qwen38_forward import trust_checkpoint_processor
-
-from .qwen38_long import LENGTHS, cases
+from .qwen4_exp_long import LENGTHS, cases
 
 
 async def run_mini(model_path, output):
     from minisgl.llm import AsyncLLM
+
     # Reference operators below are observed, not replaced with a different implementation.
-    llm = AsyncLLM(model_path, trust_remote_code=trust_checkpoint_processor(model_path), quantization="fp8", attention_backend="fi",
+    llm = AsyncLLM(model_path, quantization="fp8", attention_backend="fi",
                    page_size=16, num_page_override=2700, max_seq_len_override=33024,
                    max_running_req=2, max_prefill_rows=256, cuda_graph_max_bs=0, use_pynccl=False)
     from minisgl.models import qwen4_exp_qsa as ops
-    from sglang.kernels.ops.attention import flash_attention_v3 as fa3
+    from sgl_kernel import flash_attn as fa3
     layers = llm.config.model_config.num_kv_layers
     coverage = {}
     try:

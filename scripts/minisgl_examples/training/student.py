@@ -96,7 +96,9 @@ def load_student(
     multimodal = getattr(config, "vision_config", None) is not None
     factory = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
     processor = AutoProcessor.from_pretrained(model_name) if multimodal else tokenizer
-    model = factory.from_pretrained(model_name, config=config, dtype=dtype).to(device)
+    # Transformers 5.26 enables Hub kernels by default. Keep them disabled
+    # for student training to preserve the behavior we had with 5.14.1.
+    model = factory.from_pretrained(model_name, config=config, dtype=dtype, use_kernels=False).to(device)
     return model, trace, torch.tensor(ids, device=device), processor
 
 

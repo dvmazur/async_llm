@@ -151,7 +151,7 @@ def test_pretrained_demo_parameter_gradients_against_recurrence(record_property)
     expected_layers = config.layer_types.count("linear_attention")
     assert expected_layers > 0, "The pretrained model must contain GDN layers"
     model = AutoModelForCausalLM.from_pretrained(
-        model_path, config=config, dtype=torch.float32, local_files_only=True
+        model_path, config=config, dtype=torch.float32, local_files_only=True, use_kernels=False
     ).to(device)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()

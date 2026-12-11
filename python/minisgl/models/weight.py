@@ -126,6 +126,7 @@ def load_weight(model_path: str, device: torch.device, *,
     """Streaming weight loader. Yields (name, tensor) pairs already sharded, merged,
     and on device. Peak CPU memory: one full tensor + a small merge buffer."""
     from .config import ModelConfig
+    from .register import uses_qwen4_adapter
 
     model_folder = download_hf_weight(model_path)
     hf_config = cached_load_hf_config(model_path)
@@ -149,10 +150,12 @@ def load_weight(model_path: str, device: torch.device, *,
     # Buffer for merge groups: merged_key -> {slot: tensor}
     merge_buf: Dict[str, Dict[str, torch.Tensor]] = {}
     expert_buf: Dict[str, Dict[int, torch.Tensor]] = {}
-    flash_next = config.qwen4_text is not None
-    if flash_next:
+    architecture = config.architectures[0] if config.architectures else None
+    host_shards = set()
+    if uses_qwen4_adapter(architecture):
         from .qwen4_exp_weights import load_ram_tables
-        yield from load_ram_tables(model_folder, config.qwen4_text)
+
+        yield from load_ram_tables(model_folder, hf_config.get_text_config(), consumed_shards=host_shards)
         files.sort()  # Pack adjacent expert shards before advancing to later layers.
     for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
@@ -168,7 +171,7 @@ def load_weight(model_path: str, device: torch.device, *,
                         continue
                     if name.startswith("model.visual.") and not config.is_multimodal:
                         continue
-                if flash_next and ".ngram_embedding.shard_" in name:
+                if name in host_shards:
                     continue
                 raw = f.get_tensor(name)
                 if raw.dtype == torch.float8_e4m3fn and quantization != "fp8":
@@ -178,7 +181,7 @@ def load_weight(model_path: str, device: torch.device, *,
                 name = name.removeprefix("language_model.")
                 tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config)
                 del raw
-                info = None if flash_next and ".self_attn." in name else _get_merge_info(name)
+                info = _get_merge_info(name)
                 if info is None:
                     out = (name, tensor)
                 else:

@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import tests.training.training_engine_reference as reference
+from tests.training.fixtures import reference_math
 
 ROOT = None
 MODEL = None
@@ -506,21 +507,11 @@ async def record_image_long(args):
         engine.shutdown()
 
 
+@reference_math()
 def replay(args):
     from minisgl.training import Trace, replay_trace
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
-    from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
 
-    for name in (
-        "FusedRMSNormGated",
-        "chunk_gated_delta_rule",
-        "fused_recurrent_gated_delta_rule",
-        "causal_conv1d_fn",
-        "causal_conv1d_update",
-    ):
-        setattr(modeling, name, None)
-    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
-        setattr(modeling, name, inspect.unwrap(getattr(modeling, name)))
     data = json.loads((ROOT / f"{args.source}.json").read_text())
     saved = torch.load(ROOT / f"{args.source}.pt", weights_only=True)
     trace = Trace.from_dict(data["trace"])
@@ -535,6 +526,7 @@ def replay(args):
         dtype=dtype,
         device_map="cuda",
         attn_implementation="eager",
+        use_kernels=False,
         local_files_only=True,
     ).eval()
     actual_weights = fingerprints(canonical_weights(model))
@@ -682,7 +674,11 @@ def engine_runner(tmp_path_factory):
     directory = tmp_path_factory.mktemp("engine_replay")
     repository = Path(__file__).resolve().parents[3]
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
-    env["PYTHONPATH"] = str(repository / "python") + os.pathsep + env.get("PYTHONPATH", "")
+    # Dangerous! Child interpreters do not inherit pytest's pythonpath. The
+    # recorder imports minisgl from python/ and the stress workload from scripts/.
+    env["PYTHONPATH"] = os.pathsep.join(
+        (str(repository / "python"), str(repository / "scripts"), env.get("PYTHONPATH", ""))
+    )
 
     def run(mode, name, *extra):
         command = [

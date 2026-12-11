@@ -1,8 +1,8 @@
 """Test Qwen3_5 async engine (shared-cache) with an image in the prompt.
 
-Gated on a GPU and the Qwen3.5-0.8B checkpoint. Greedy generation compares
-BF16 engines token for token. The FP32 HF model checks the score of every
-chosen token on the same history and supplies the reference logits.
+Gated on a GPU and the Qwen3.5-0.8B checkpoint. Each generated token must
+maximize the HF BF16 logits on its own history. HF FP32 also checks the
+canonical HF continuation and supplies the reference logits.
 
   - single-worker AR over an image prompt greedy-matches HF ``generate``;
   - a 2-worker (thinker/writer-style) group over the image prompt decodes coherent, distinct streams;
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -37,17 +38,53 @@ _MODEL_ID = "Qwen/Qwen3.5-0.8B"
 _GREEDY_TOKENS = 10
 
 
-def _check_greedy_scores(fp32_model, inputs, tokens):
-    output = fp32_model(**inputs, use_cache=True, logits_to_keep=1)
+def _scores_on_history(model, inputs, tokens):
+    output = model(**inputs, use_cache=True, logits_to_keep=1)
     for i, token in enumerate(tokens):
-        scores = output.logits[0, -1]
+        yield output.logits[0, -1], token
+        if i + 1 < len(tokens):
+            output = model(input_ids=token.view(1, 1), past_key_values=output.past_key_values,
+                           use_cache=True, logits_to_keep=1)
+
+
+def _check_greedy_scores(fp32_model, inputs, tokens):
+    for i, (scores, token) in enumerate(_scores_on_history(fp32_model, inputs, tokens)):
         best = scores.max()
         rounded = best.to(torch.bfloat16)
         spacing = torch.nextafter(rounded, torch.full_like(rounded, torch.inf)).float() - rounded.float()
         assert best - scores[token] <= spacing, f"BF16 choice at step {i} exceeds one BF16 ULP of the FP32 maximum"
-        if i + 1 < len(tokens):
-            output = fp32_model(input_ids=token.view(1, 1), past_key_values=output.past_key_values,
-                                use_cache=True, logits_to_keep=1)
+
+
+def _check_exact_maxima(bf16_model, inputs, tokens):
+    # Dangerous! BF16 can tie exactly. Feed HF the token Mini actually chose,
+    # then check the next distribution on that branch. No epsilon or recasting.
+    for i, (scores, token) in enumerate(_scores_on_history(bf16_model, inputs, tokens)):
+        best = scores.max()
+        assert torch.isfinite(best) and scores[token] == best, (
+            f"step {i}: token {int(token)} scored {scores[token].item()}, HF maximum {best.item()}"
+        )
+
+
+def test_exact_greedy_tie_follows_selected_history():
+    best = torch.tensor(2, dtype=torch.bfloat16)
+    lower = torch.nextafter(best, torch.tensor(-torch.inf, dtype=best.dtype))
+
+    def model(input_ids, past_key_values=None, **kwargs):
+        if past_key_values is None:
+            scores = torch.stack((best, best, lower))
+        elif input_ids.item() == 1:
+            scores = torch.stack((lower, lower, best))
+        else:
+            scores = torch.stack((best, lower, lower))
+        return SimpleNamespace(logits=scores.view(1, 1, -1), past_key_values=True)
+
+    inputs = {"input_ids": torch.tensor([[0]])}
+    _check_exact_maxima(model, inputs, torch.tensor([0, 0]))
+    _check_exact_maxima(model, inputs, torch.tensor([1, 2]))
+    with pytest.raises(AssertionError, match="step 0"):
+        _check_exact_maxima(model, inputs, torch.tensor([2, 0]))
+    with pytest.raises(AssertionError, match="step 1"):
+        _check_exact_maxima(model, inputs, torch.tensor([1, 0]))
 
 
 @functools.lru_cache(maxsize=1)
@@ -66,6 +103,8 @@ def _make_hf_reference():
     follow_up_2 = _make_hf_inputs(processor, 1, text="What is the difference?", add_generation_prompt=True)
     follow_up_1.pop("attention_mask"); follow_up_2.pop("attention_mask")  # attention_mask confuses HF with cache
     with torch.no_grad():
+        # Dangerous! HF FP32 and BF16 can choose different tokens on this image.
+        # Keep the canonical path and check each of its choices against FP32 scores.
         bf16_model, _ = _make_hf_model(torch.bfloat16)
         greedy = bf16_model.generate(**one.to(_DEVICE), max_new_tokens=_GREEDY_TOKENS, do_sample=False)
         _check_greedy_scores(model, one, greedy[0, one["input_ids"].shape[-1]:])
@@ -106,6 +145,20 @@ def vision_engine():
     return _build_async_engine()
 
 
+@pytest.fixture
+def check_vision_greedy(vision_engine):
+    ref = vision_engine[3]
+
+    @torch.inference_mode()
+    def check(actual):
+        assert len(actual) == len(ref["greedy_ids"])
+        tokens = torch.tensor(actual, device=_DEVICE)
+        bf16_model, _ = _make_hf_model(torch.bfloat16)
+        _check_exact_maxima(bf16_model, ref["one"], tokens)
+
+    return check
+
+
 def _make_synthetic_image_block(config, h: int, w: int, seed: int):
     """Synthetic image block ids/pixel_values/grid/mRoPE (no PIL/processor), shaped
     as the vision tower expects; different (h, w) -> different grid + mRoPE span."""
@@ -126,7 +179,7 @@ def _make_synthetic_image_block(config, h: int, w: int, seed: int):
     return ids, pixel_values, grid, mm_token_type_ids
 
 
-def test_ar_image_single_worker_matches_hf_greedy(vision_engine):
+def test_ar_image_single_worker_matches_hf_greedy(vision_engine, check_vision_greedy):
     _, engine, session, ref, mc = vision_engine
     input_ids = ref["one"]["input_ids"][0].to(torch.int32)
     mm_token_type_ids = ref["one"]["mm_token_type_ids"][0]
@@ -146,10 +199,10 @@ def test_ar_image_single_worker_matches_hf_greedy(vision_engine):
     for _ in range(N - 1):
         cur = session.decode_step(group, cur).argmax(-1).to(torch.int32)
         ar_greedy_ids.append(int(cur[0]))
-    assert ar_greedy_ids == hf_greedy_ids, f"AR {ar_greedy_ids}\nHF {hf_greedy_ids}"
+    check_vision_greedy(ar_greedy_ids)
 
 
-def test_ar_image_decode_into_image_block_matches_hf_greedy(vision_engine):
+def test_ar_image_decode_into_image_block_matches_hf_greedy(vision_engine, check_vision_greedy):
     """Same greedy continuation, but decoding *into* the image block itself: the
     block's mRoPE span (compressed by the image, so != num_tokens) has to advance
     by one per decoded token, or every step would rotate at the same position."""
@@ -169,7 +222,7 @@ def test_ar_image_decode_into_image_block_matches_hf_greedy(vision_engine):
     for _ in range(len(ref["greedy_ids"]) - 1):
         cur = session.decode_step(group, cur).argmax(-1).to(torch.int32)
         ar_greedy_ids.append(int(cur[0]))
-    assert ar_greedy_ids == ref["greedy_ids"], f"AR {ar_greedy_ids}\nHF {ref['greedy_ids']}"
+    check_vision_greedy(ar_greedy_ids)
     assert prompt.mrope_span == span_after_prefill + len(ref["greedy_ids"]) - 1
 
 

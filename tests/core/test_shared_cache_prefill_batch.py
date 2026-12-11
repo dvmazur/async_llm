@@ -40,7 +40,7 @@ def _build_engine(model_path: str):
         tp_info=DistributedInfo(rank=0, size=1),
         dtype=torch.bfloat16,
         max_running_req=8,
-        # Shared-cache prefill uses FlashInfer FA2. Use the same kernel for
+        # Dangerous! Shared-cache prefill uses FlashInfer FA2. Use the same kernel for
         # the single-request control so this comparison isolates batching.
         attention_backend="fi",
         cuda_graph_bs=[2, 4],

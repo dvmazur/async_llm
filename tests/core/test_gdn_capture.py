@@ -11,6 +11,50 @@ from tests.core.test_gdn_compose import capture as capture_graph
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA affine capture')
 
 
+@pytest.mark.parametrize('state_dtype', [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_shared_decode_preserves_each_write_blocks_affine(state_dtype):
+    from minisgl.models.qwen3_5_delta import _recurrent_delta
+
+    # Dangerous! Saving the composed final state as the block's B works for
+    # an isolated root. A shared prefix and two distinct targets expose it.
+    torch.manual_seed(7302)
+    device = torch.device('cuda')
+    h, dk, dv = 2, 16, 8
+    ar = SharedCacheGDN(num_heads=h, head_k_dim=dk, head_v_dim=dv, conv_dim=7,
+                        conv_kernel=4, device=device, state_dtype=state_dtype)
+    buf = GDNDecodeBuffers(ar, 1, 2, 2, torch.bfloat16)
+    prefix, existing, empty = [CacheBlock(device) for _ in range(3)]
+
+    def sample(*shape, dtype=state_dtype):
+        return torch.randn(shape, device=device, dtype=dtype)
+
+    for block in (prefix, existing):
+        block.linear_affine[0] = (sample(1, h, dk, dk), sample(1, h, dv, dk))
+    refs = [CacheBlock(device) for _ in range(2)]
+    refs[0].linear_affine[0] = tuple(x.clone() for x in existing.linear_affine[0])
+    reference = ReferenceGDN(num_heads=h, head_k_dim=dk, head_v_dim=dv,
+                             conv_dim=7, conv_kernel=4, device=device)
+    reference.set_context([[block] for block in refs], refs)
+    ar.set_context([[prefix, existing], [prefix]], [existing, empty])
+    ar.prepare_decode(1, torch.bfloat16, buffers=buf)
+    initial = buf.compose(0)
+    q, k, v = [sample(2, 1, h, size, dtype=torch.bfloat16) for size in (dk, dk, dv)]
+    g = -sample(2, 1, h, dtype=torch.float32).abs()
+    beta = sample(2, 1, h, dtype=torch.float32).sigmoid()
+    # Compare the batched outputs to independent workers, each with its own read chain.
+    expected = torch.cat([_recurrent_delta(q[i:i+1], k[i:i+1], v[i:i+1], g[i:i+1],
+                                            beta[i:i+1], initial[i:i+1])[0] for i in range(2)])
+    reference.capture_token_affines(0, k, v, g.exp(), beta)
+    actual, _ = _recurrent_delta(q, k, v, g, beta, initial)
+    ar.capture_token_affines(0, k, v, g.exp(), beta)
+    ar.finish_decode(True)
+    torch.testing.assert_close(actual, expected)
+    for block, ref in zip((existing, empty), refs, strict=True):
+        for saved, expected_state in zip(block.linear_affine[0], ref.linear_affine[0], strict=True):
+            torch.testing.assert_close(saved, expected_state.to(state_dtype))
+
+
 @pytest.mark.parametrize('dk,dv', [(8, 6), (37, 23), (128, 128)])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('eps', [1e-6, 1e-3])

@@ -181,7 +181,9 @@ def transformers_run(args,cases):
         # HF names that module "lm_head", not the config's "model.lm_head".
         quant['modules_to_not_convert']=list(quant.get('modules_to_not_convert',[]))+['lm_head']
         save_json(args.output/'effective_reference_quant_config.json',quant)
-    model,info=AutoModelForImageTextToText.from_pretrained(args.model,config=config,
+    # Dangerous! Transformers 5.26 enables Hub kernels by default. Compare
+    # against its own operators when measuring the serialized FP8 checkpoint.
+    model,info=AutoModelForImageTextToText.from_pretrained(args.model,config=config,use_kernels=False,
         dtype=torch.bfloat16,device_map='cuda',attn_implementation='sdpa',output_loading_info=True)
     save_json(args.output/'loading_info.json',info)
     assert not info.get('missing_keys') and not info.get('mismatched_keys'),info

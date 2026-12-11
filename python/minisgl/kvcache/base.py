@@ -20,6 +20,15 @@ class BaseKVCachePool(ABC):
     def v_cache(self, index: int) -> torch.Tensor: ...
 
     @abstractmethod
+    def copy_slots(self, source: torch.Tensor, destination: torch.Tensor) -> None: ...
+
+    def release_block(self, block_id: int) -> None:
+        """Release any metadata owned by the logical block."""
+
+    def merge_blocks(self, destination, left, right) -> None:
+        """Update block metadata after physical slots have been copied."""
+
+    @abstractmethod
     def store_kv(
         self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int
     ) -> None: ...

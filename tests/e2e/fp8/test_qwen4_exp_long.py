@@ -7,9 +7,9 @@ import sys
 import pytest
 import torch
 
-from .qwen38_forward import checkpoint_path
+from .qwen4_exp_forward import checkpoint_path
 from .comparison import ERROR_METRICS, aggregate, distances
-from .qwen38_long import LENGTHS, cases
+from .qwen4_exp_long import LENGTHS, cases
 
 
 def check_long(directory):
@@ -40,7 +40,7 @@ def test_full_forward_at_8k_and_32k(tmp_path, pytestconfig):
     workers = {"sglang": pytestconfig.getoption("--fp8-sglang-python"),
                "transformers": pytestconfig.getoption("--fp8-transformers-python"), "mini": sys.executable}
     for engine, python in workers.items():
-        subprocess.run([python, "-m", "tests.e2e.fp8.qwen38_long",
+        subprocess.run([python, "-m", "tests.e2e.fp8.qwen4_exp_long",
                         engine, checkpoint_path(), str(tmp_path)],
                        check=True, timeout=pytestconfig.getoption("--fp8-timeout"))
     check_long(Path(tmp_path))
@@ -56,7 +56,7 @@ def test_learned_indexer_at_production_budget(length):
         Qwen4ExpTextQSAIndexer, Qwen4ExpTextRotaryEmbedding, apply_rotary_pos_emb,
     )
     from minisgl.models.qwen4_exp_qsa import Segment, Write, attend_views, geometry, score_groups, store_groups
-    from tests.core.test_qwen38_index_selection import last_query, selected_logical
+    from tests.core.test_qwen4_exp_index_selection import last_query, selected_logical
 
     model = Path(checkpoint_path())
     hf = AutoConfig.from_pretrained(model, local_files_only=True).text_config

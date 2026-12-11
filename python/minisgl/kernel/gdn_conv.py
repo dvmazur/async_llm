@@ -9,7 +9,7 @@ from triton.language.extra.cuda import libdevice
 @tr.jit
 def _prefill_conv(QKV, Weight, Read, Write, Cu, Owner, Local, Out,
                   T: tl.constexpr, C: tl.constexpr, K: tl.constexpr,
-                  BT: tl.constexpr, BC: tl.constexpr, ROUND_SUM: tl.constexpr):
+                  BT: tl.constexpr, BC: tl.constexpr):
     row = tl.program_id(0) * BT + tl.arange(0, BT)
     channel = tl.program_id(1) * BC + tl.arange(0, BC)
     # Owner/local metadata includes padding, but padding must not read row0's
@@ -31,13 +31,9 @@ def _prefill_conv(QKV, Weight, Read, Write, Cu, Owner, Local, Out,
                       mask & (pos[:, None] < 0) & (prior[:, None].to(tl.uint64) != 0), other=0.)
         value = tl.where(pos[:, None] >= 0, fresh, old)
         weight = tl.load(Weight + channel * K + tap, channel < C, other=0.)
-        product = value.to(tl.float32) * weight[None, :].to(tl.float32)
-        if not ROUND_SUM:
-            product = product.to(QKV.dtype.element_ty).to(tl.float32)
-        acc += product
-    if ROUND_SUM:
-        # Qwen4Exp applies SiLU to the materialized convolution result.
-        acc = acc.to(QKV.dtype.element_ty).to(tl.float32)
+        # Preserve Torch: BF16/FP16 product rounded BEFORE FP32 accumulation.
+        product = (value.to(tl.float32) * weight[None, :].to(tl.float32)).to(QKV.dtype.element_ty)
+        acc += product.to(tl.float32)
     result = tl.div_rn(acc, 1. + libdevice.exp(-acc))
     # Preserve the channel-major output, hence downstream reduction layout.
     tl.store(Out + channel[None, :] * T + row[:, None], tl.where(active[:, None], result, 0.),
@@ -55,7 +51,7 @@ def _prefill_conv(QKV, Weight, Read, Write, Cu, Owner, Local, Out,
                  last[:, None] & (channel[None, :] < C))
 
 
-def prefill_conv(qkv, weight, read, write, cu, owner, local, output, *, round_sum=False):
+def prefill_conv(qkv, weight, read, write, cu, owner, local, output):
     """Write channel-major output and fresh conv states; inputs remain intact."""
     rows, channels = qkv.shape
     assert qkv.is_cuda and qkv.is_contiguous()
@@ -66,5 +62,5 @@ def prefill_conv(qkv, weight, read, write, cu, owner, local, output, *, round_su
     assert output.device == qkv.device and output.dtype == qkv.dtype
     _prefill_conv[(tr.cdiv(rows, 16), tr.cdiv(channels, 64))](
         qkv, weight, read, write, cu, owner, local, output,
-        rows, channels, weight.shape[-1], 16, 64, round_sum, num_warps=4, enable_fp_fusion=False)
+        rows, channels, weight.shape[-1], 16, 64, num_warps=4, enable_fp_fusion=False)
     return output

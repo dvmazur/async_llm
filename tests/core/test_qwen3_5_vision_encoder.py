@@ -43,7 +43,11 @@ torch.backends.cudnn.allow_tf32 = False
 @functools.lru_cache(maxsize=1)
 def _make_hf_model(dtype=torch.float32):
     """HF reference model + processor."""
-    model = AutoModelForImageTextToText.from_pretrained(_MODEL_ID, dtype=dtype, device_map=_DEVICE).eval()
+    # Dangerous! Transformers 5.26 can replace the reference operators with Hub
+    # kernels. The vision comparisons use the stock implementation in both dtypes.
+    model = AutoModelForImageTextToText.from_pretrained(
+        _MODEL_ID, dtype=dtype, device_map=_DEVICE, use_kernels=False
+    ).eval()
     return model, AutoProcessor.from_pretrained(_MODEL_ID)
 
 

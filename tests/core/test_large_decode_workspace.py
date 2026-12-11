@@ -23,6 +23,8 @@ def test_learned_64_worker_16_segment_decode_workspace(tmp_path):
         runner, io = session.graph_runner, session.graph_io
         workspace = session.sc_attn._workspace
         required = max(r[1] for b in io.attention.values() for r in b.workspace_requirements())
+        # Dangerous! The size reported for this real catalogue varies with
+        # FlashInfer. test_large_decode_catalogue_plans_and_replays forces growth.
         assert workspace.numel() >= required > 0
         groups = [[session.create_block() for _ in range(64)] for _ in range(2)]
         ids = torch.arange(10, 74, dtype=torch.int32)

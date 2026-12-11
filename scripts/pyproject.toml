@@ -7,8 +7,8 @@ name = "minisgl-examples"
 version = "0.1.0"
 description = "Inference demos and trace training workflows for minisgl"
 readme = "README.md"
-requires-python = ">=3.10"
-dependencies = ["minisgl", "peft>=0.22.0,<0.23; python_version >= '3.11'"]
+requires-python = ">=3.11"
+dependencies = ["minisgl", "peft>=0.22.0,<0.23"]
 
 [project.optional-dependencies]
 notebooks = ["ipykernel", "ipywidgets", "jupyterlab"]

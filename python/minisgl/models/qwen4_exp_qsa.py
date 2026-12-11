@@ -14,7 +14,6 @@ class Segment:
     local_start: int = 0
     implicit_self: bool = False
     rope_offset: int | None = None
-    key_origin: int | None = None
 
 
 @dataclass
@@ -23,7 +22,6 @@ class Write:
     old_length: int
     edges: dict
     group_positions: torch.Tensor | None = None
-    key_origin: int = 0
 
 
 @dataclass
@@ -46,8 +44,6 @@ class Geometry:
     visible: torch.Tensor
     n_groups: int
     boundaries: torch.Tensor
-    attention_positions: list[torch.Tensor]
-    common_key_frame: bool
 
 
 def geometry(view, ratio, rope_pool=None):
@@ -93,15 +89,8 @@ def geometry(view, ratio, rope_pool=None):
         count = len(crossings)
         local = rope_pool[torch.stack(cross_slots[:count])]
         cross_pos = local + local.new_tensor(cross_offsets[:count])[:, None]
-    # The indexer always uses block-local keys. Attention keys can already
-    # share a frame, even when their physical pages belong to different blocks.
-    common_frame = all(not s.segment.implicit_self and s.segment.key_origin is not None
-                       and s.segment.key_origin == s.segment.rope_offset for s in spans)
-    attention_positions = ([view.positions] if common_frame else
-                           [s.query_positions + s.segment.key_origin if s.segment.key_origin
-                            else s.query_positions for s in spans])
     return Geometry(spans, crossings, torch.tensor(ids, dtype=torch.long, device=device),
-                    cross_pos, visible, offset // ratio, bounds, attention_positions, common_frame)
+                    cross_pos, visible, offset // ratio, bounds)
 
 
 def rotate(x, rotary, positions):
@@ -212,7 +201,7 @@ def segment_table(positions, layout, slots):
 
 def segmented_attention(q, k, v, table, counts, segments, scale):
     if q.is_cuda:
-        from sglang.kernels.ops.attention.flash_attention_v3 import flash_attn_with_kvcache
+        from sgl_kernel.flash_attn import flash_attn_with_kvcache
         from flashinfer import merge_states
 
         out, lse, *_ = flash_attn_with_kvcache(
@@ -243,13 +232,9 @@ def attend_views(indexer, rotary, query, iq, views, layouts, group_pool, layer, 
     gathered = {}
     for view, layout in zip(views, layouts, strict=True):
         pos = selected_positions(indexer, rotary, iq[view.rows], view, layout, group_pool, layer, gathered)
-        if layout.common_key_frame:
-            table = view.slots[pos.clamp_max(len(view.slots) - 1)].int()
-            count = (pos < len(view.slots)).sum(-1, dtype=torch.int32)
-        else:
-            table, count = segment_table(pos, layout, view.slots)
+        table, count = segment_table(pos, layout, view.slots)
         q = query[view.rows]
-        queries.append(torch.stack([rotate(q, rotary, p) for p in layout.attention_positions], dim=1))
+        queries.append(torch.stack([rotate(q, rotary, span.query_positions) for span in layout.spans], dim=1))
         tables.append(table)
         lengths.append(count)
     # Pad only the segment axis/metadata; all histories share the original KV storage.

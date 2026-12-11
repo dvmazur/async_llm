@@ -45,6 +45,25 @@ def _make_llm():
     return AsyncLLM(async_engine=engine), session
 
 
+@pytest.mark.parametrize("family", ["qwen4_moe", "qwen4_exp", "qwen3_5"])
+def test_processor_trust_follows_checkpoint_family(monkeypatch, tmp_path, family):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from minisgl.utils import hf
+
+    path = str(tmp_path / "renamed-checkpoint")
+    processor = Mock()
+    load = Mock(return_value=processor)
+    monkeypatch.setattr(hf, "_load_hf_config", lambda _: SimpleNamespace(model_type=family))
+    monkeypatch.setattr(hf.AutoProcessor, "from_pretrained", load)
+    model_config = SimpleNamespace(is_multimodal=True)
+    engine = SimpleNamespace(config=SimpleNamespace(model_config=model_config))
+    llm = AsyncLLM(path, engine=engine, async_engine=SimpleNamespace(session=SimpleNamespace(engine=engine)))
+    assert llm.processor is processor and llm.tokenizer is processor.tokenizer
+    kwargs = {"trust_remote_code": True} if family == "qwen4_moe" else {}
+    load.assert_called_once_with(path, **kwargs)
+
+
 def test_public_imports():
     from minisgl.async_cache import AsyncContext as ac
     from minisgl.llm import AsyncLLM as al

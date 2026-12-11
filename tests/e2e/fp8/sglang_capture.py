@@ -41,7 +41,7 @@ def install_observer():
     from sglang.srt.model_executor.model_runner import ModelRunner
 
     original = ModelRunner.forward
-    pending, rows, modes = None, [], []
+    pending, rows, modes, prefill_ranges = None, [], [], []
 
     def observed(self, batch, *args, **kwargs):
         nonlocal pending
@@ -58,9 +58,18 @@ def install_observer():
             plan.unlink()
             rows.clear()
             modes.clear()
-        if batch.forward_mode.is_extend() and int(batch.seq_lens[0]) < pending["length"]:
-            return result
+            prefill_ranges.clear()
         assert batch.batch_size == 1
+        if batch.forward_mode.is_extend():
+            # Dangerous! Only the final chunk produces the logits under test.
+            # Record every forward to distinguish a cache hit from a cold prefill.
+            stop = int(batch.seq_lens[0])
+            start = stop - batch.input_ids.numel()
+            assert 0 <= start < stop <= pending["length"]
+            assert not prefill_ranges or start == prefill_ranges[-1][1]
+            prefill_ranges.append([start, stop])
+            if stop < pending["length"]:
+                return result
         logits = result.logits_output.next_token_logits
         next_id = pending["teacher"][len(rows)]
         rows.append(logits[0].detach().float().cpu())
@@ -69,7 +78,8 @@ def install_observer():
         logits[0, next_id] = 0
         if len(rows) == len(pending["teacher"]):
             torch.save(torch.stack(rows), directory / "logits.pt")
-            (directory / "modes.json").write_text(json.dumps({"modes": modes}))
+            (directory / "modes.json").write_text(json.dumps(
+                {"modes": modes, "prefill_ranges": prefill_ranges}))
             pending = None
         return result
 

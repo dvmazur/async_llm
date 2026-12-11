@@ -472,4 +472,41 @@ def test_page_capacity_uses_local_memory_and_global_min(monkeypatch):
         num_page_override=None,
         memory_ratio=0.9,
     )
-    assert engine_impl.Engine._determine_num_pages(engine, 10000, options) == 17
+    layout = engine_impl.kvcache_layout(config, 1, engine.dtype, options.tp_info.size)
+    assert engine_impl.Engine._determine_num_pages(engine, 10000, options, layout.bytes_per_page) == 17
+
+
+@pytest.mark.parametrize("qsa", [False, True])
+def test_cache_page_size_and_slot_copy(qsa):
+    from minisgl.kvcache import kvcache_layout
+
+    config = _config()
+    if qsa:
+        from tests.core.test_qwen4_exp_shared_forward import config as tiny_qsa_config
+
+        # Dangerous! Exercise the actual Qwen4 layout, including PLE buffers.
+        text = tiny_qsa_config()
+        text.architectures = ["Qwen4ExpForConditionalGeneration"]
+        config = ModelConfig.from_hf(text)
+    layout = kvcache_layout(config, 4, torch.bfloat16, 2, hf_config=text if qsa else None)
+    pool = layout.allocate(3, torch.device("cpu"))
+    tables = [
+        layer.flatten(0, 1)
+        for i in range(pool.num_layers)
+        for layer in (pool.k_cache(i), pool.v_cache(i))
+    ]
+    if qsa:
+        tables.extend([*pool.index_keys.unbind(0), pool.token_ids, pool.rope_positions,
+                       *pool.ple_conv.values()])
+    assert sum(t.numel() * t.element_size() for t in tables) == 3 * layout.bytes_per_page
+    source = torch.tensor([9, 1, 5])
+    destination = torch.tensor([1, 5, 3])
+    expected = []
+    for table in tables:
+        table.copy_(torch.arange(table.numel()).view_as(table) % 251)
+        snapshot = table.clone()
+        snapshot[destination] = table[source]
+        expected.append(snapshot)
+    pool.copy_slots(source, destination)
+    for table, snapshot in zip(tables, expected, strict=True):
+        torch.testing.assert_close(table, snapshot, rtol=0, atol=0)

@@ -1,6 +1,7 @@
 """Short TP1 text parity panel. Run each worker in a separate process on one GPU."""
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 import sys
@@ -22,9 +23,16 @@ def checkpoint_path():
     return os.getenv("QWEN4_MODEL") or os.getenv("QWEN38_MODEL")
 
 
+def checkpoint_model_type(model):
+    from transformers import PretrainedConfig
+
+    raw, _ = PretrainedConfig.get_config_dict(model)
+    return raw.get("model_type")
+
+
 def trust_checkpoint_processor(model):
     # Qwen4 ships its tokenizer and processor as Python modules with the weights.
-    return os.getenv("QWEN4_MODEL") == str(model)
+    return checkpoint_model_type(model) == "qwen4_moe"
 
 
 def run_sglang(model, output):
@@ -52,6 +60,11 @@ def run_mini(model, output):
                                  page_size=16, num_page_override=16, max_seq_len_override=128,
                                  max_running_req=2, cuda_graph_max_bs=0, use_pynccl=False))
     try:
+        from minisgl.models import qwen3_5_delta as delta
+
+        gdn = {"prefill": "torch" if delta._fla_chunk is None else "fla",
+               "decode": "torch" if delta._fla_recurrent is None else "fla"}
+        (output / "mini-gdn.json").write_text(json.dumps(gdn))
         session = SharedCacheSession(engine)
         native = engine.model.model
         tables = [layer.ple.module.ple_embedding.ngram_embedding.weight for layer in native.layers.op_list
@@ -122,7 +135,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.engine == "transformers":
-        from .qwen38_reference import run_transformers
+        from .qwen4_exp_reference import run_transformers
         run_transformers(args.model, args.output)
     else:
         {"mini": run_mini, "sglang": run_sglang}[args.engine](args.model, args.output)

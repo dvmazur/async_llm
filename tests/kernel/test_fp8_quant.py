@@ -105,7 +105,7 @@ def test_linear_matches_sglang_quantized_reference(rows,n,k):
     if torch.cuda.get_device_capability()[0] == 12:
         expected = reference.cutlass_w8a8_block_fp8_linear_with_fallback(x,w,[128,128],s)
     else:
-        # SGLang's blockwise CUTLASS kernel is SM120-only. On other GPUs
+        # Dangerous! SGLang's blockwise CUTLASS kernel is SM120-only. On other GPUs
         # check the same SGLang-quantized inputs with an independent FP64 GEMM.
         q, scales = reference.sglang_per_token_group_quant_fp8(x, 128)
         x64 = q.double() * scales.double().repeat_interleave(128, dim=1)

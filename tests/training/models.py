@@ -59,6 +59,10 @@ def tiny_hybrid():
 
 
 def torch_hybrid():
+    # In 5.26 the constructor always creates the native norm. Reference-kernel
+    # fixtures unwrap the functions used at forward time.
+    if not hasattr(modeling_qwen3_5, "FusedRMSNormGated"):
+        return tiny_hybrid()
     with patch.multiple(
         modeling_qwen3_5,
         FusedRMSNormGated=None,

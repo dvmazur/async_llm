@@ -34,6 +34,9 @@ def pretrained_hybrid(torch_reference_kernels):
         dtype=torch.float32,
         device_map="cuda",
         attn_implementation="eager",
+        # Transformers 5.26 enables Hub kernels by default. Keep them disabled
+        # for the reference logits to preserve the behavior we had with 5.14.1.
+        use_kernels=False,
         local_files_only=True,
     ).eval()
 

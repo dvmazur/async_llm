@@ -2,9 +2,11 @@ import importlib
 
 from .config import ModelConfig
 
+_QWEN4 = (".qwen4_exp", "Qwen4ExpForCausalLM")
+
 _MODEL_REGISTRY = {
-    "Qwen4ExpForConditionalGeneration": (".qwen4_exp", "Qwen4ExpForCausalLM"),
-    "Qwen4MoeForConditionalGeneration": (".qwen4_exp", "Qwen4ExpForCausalLM"),
+    "Qwen4ExpForConditionalGeneration": _QWEN4,
+    "Qwen4MoeForConditionalGeneration": _QWEN4,
     "LlamaForCausalLM": (".llama", "LlamaForCausalLM"),
     "Qwen2ForCausalLM": (".qwen2", "Qwen2ForCausalLM"),
     "Qwen3ForCausalLM": (".qwen3", "Qwen3ForCausalLM"),
@@ -17,12 +19,23 @@ _MODEL_REGISTRY = {
 }
 
 
-def get_model_class(model_architecture: str, model_config: ModelConfig):
+def uses_qwen4_adapter(architecture: str | None) -> bool:
+    return _MODEL_REGISTRY.get(architecture) == _QWEN4
+
+
+def resolve_model_class(model_architecture: str):
     if model_architecture not in _MODEL_REGISTRY:
         raise ValueError(f"Model architecture {model_architecture} not supported")
     module_path, class_name = _MODEL_REGISTRY[model_architecture]
     module = importlib.import_module(module_path, package=__package__)
     model_cls = getattr(module, class_name)
+    return model_cls
+
+
+def get_model_class(model_architecture: str, model_config: ModelConfig, hf_config=None):
+    model_cls = resolve_model_class(model_architecture)
+    if uses_qwen4_adapter(model_architecture):
+        return model_cls(model_config, hf_config)
     return model_cls(model_config)
 
 

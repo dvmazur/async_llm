@@ -6,7 +6,7 @@ import torch
 hf = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-from minisgl.models.qwen4_exp_cache import SharedPLE, SharedQSA, ViewNGram, attention_key_positions, build_views
+from minisgl.models.qwen4_exp_cache import SharedPLE, SharedQSA, ViewNGram, build_views
 from minisgl.shared_cache.shared_block import CacheBlock
 
 
@@ -39,10 +39,37 @@ def config():
     )
 
 
-def plan(chains, writers, sizes, locations, prefill):
+def test_chunk_fallback_preserves_model_recurrence(monkeypatch):
+    from minisgl.models import qwen3_5_delta as delta
+
+    monkeypatch.setattr(delta, "_fla_chunk", None)
+    generator = torch.Generator().manual_seed(53)
+    q, k, v = (torch.randn(1, 65, 2, 16, generator=generator).bfloat16() for _ in range(3))
+    g = -torch.rand(1, 65, 2, generator=generator)
+    beta = torch.rand(1, 65, 2, generator=generator).bfloat16()
+    state = torch.randn(1, 2, 16, 16, generator=generator)
+    actual = delta._chunk_delta(q, k, v, g, beta, initial_state=state)
+    chunk = delta._chunk_gated_delta_rule(q, k, v, g, beta, initial_state=state)
+    scan = delta._recurrent_gated_delta_rule(q, k, v, g, beta, state)
+    for tensor, chunked, sequential in zip(actual, chunk, scan, strict=True):
+        torch.testing.assert_close(tensor, chunked, rtol=0, atol=0)
+        # The sequential scan also exercises the 64-token chunk boundary.
+        torch.testing.assert_close(tensor, sequential)
+
+
+def load_shared_qsa(module, weights):
+    weights = dict(weights)
+    for param in ("weight", "bias"):
+        if f"q_proj.{param}" in weights:
+            weights[f"qkv_proj.{param}"] = torch.cat([
+                weights.pop(f"{projection}_proj.{param}") for projection in ("q", "k", "v")])
+    module.load_state_dict(weights, assign=True)
+
+
+def plan(chains, writers, sizes, locations, prefill, edges):
     batch = SimpleNamespace(reqs=[SimpleNamespace(extend_len=n) for n in sizes],
                             is_prefill=prefill, out_loc=torch.tensor(locations))
-    return build_views(batch, SimpleNamespace(cache_structure=chains, write_to=writers), None)
+    return build_views(batch, SimpleNamespace(cache_structure=chains, write_to=writers), None, edges)
 
 
 class Pool:
@@ -62,20 +89,21 @@ def test_paged_qsa_reorders_blocks_and_selects_across_page_boundaries():
     c = config()
     c._attn_implementation = "eager"
     reference, actual = hf.Qwen4ExpTextAttention(c, 1), SharedQSA(c, 1)
-    actual.load_state_dict(reference.state_dict())
+    load_shared_qsa(actual, reference.state_dict())
     rotary, pool = hf.Qwen4ExpTextRotaryEmbedding(c), Pool()
     raw = torch.zeros(32, c.indexer_head_dim)
     x = torch.randn(12, c.hidden_size)
     a, b = CacheBlock(torch.device("cpu"), 2), CacheBlock(torch.device("cpu"), 2)
     # Noncontiguous slots, odd block length, reversed order, simultaneous writes.
+    edges = {}
     starts = [[10, 2], [18, 8, 22]]
     for owner, rows, pages in [(a, x[:3], starts[0]), (b, x[3:8], starts[1])]:
         slots = torch.tensor([p+j for p in pages for j in range(2)][:len(rows)])
-        v = plan([[owner]], [owner], [len(rows)], slots.tolist(), True)
+        v = plan([[owner]], [owner], [len(rows)], slots.tolist(), True, edges)
         actual.forward_paged(rows, rotary, pool, 0, raw, slots, v)
         owner.grow_pages(torch.tensor(pages), len(rows))
     slots = torch.tensor([3, 23])
-    views = plan([[b, a], [a, b]], [a, b], [1, 1], slots.tolist(), False)
+    views = plan([[b, a], [a, b]], [a, b], [1, 1], slots.tolist(), False, edges)
     y = actual.forward_paged(x[8:10], rotary, pool, 0, raw, slots, views)
     for i, seq in enumerate([torch.cat((x[3:8], x[9:10], x[:3], x[8:9])),
                              torch.cat((x[:3], x[8:9], x[3:8], x[9:10]))]):
@@ -99,12 +127,13 @@ def test_ple_preserves_eos_ngrams_and_dilated_conv_across_blocks():
     token_pool = torch.empty(32, dtype=torch.long)
     conv = torch.empty(32, x.shape[-1])
     prefix, tail = (CacheBlock(torch.device("cpu"), 2) for _ in range(2))
+    edges = {}
     ys = []
     for chain, writer, sl, pages in [([prefix], prefix, slice(0, 4), [6, 20]),
                                      ([prefix, tail], tail, slice(4, 9), [0, 12, 8])]:
         n = sl.stop - sl.start
         slots = torch.tensor([p+j for p in pages for j in range(2)][:n])
-        views = plan([chain], [writer], [n], slots.tolist(), True)
+        views = plan([chain], [writer], [n], slots.tolist(), True, edges)
         token_pool[slots] = ids[0, sl]
         ys.append(actual(x[:, sl], ids[:, sl], (views, token_pool, conv, slots)))
         writer.grow_pages(torch.tensor(pages), n)
@@ -117,19 +146,20 @@ def test_partial_compression_group_crosses_blocks_and_aux_self_uses_query_positi
     c = config()
     c._attn_implementation = "eager"
     ref, actual = hf.Qwen4ExpTextAttention(c, 1), SharedQSA(c, 1)
-    actual.load_state_dict(ref.state_dict())
+    load_shared_qsa(actual, ref.state_dict())
     rotary, pool = hf.Qwen4ExpTextRotaryEmbedding(c), Pool()
     raw = torch.zeros(32, c.indexer_head_dim)
     a, b, outside = (CacheBlock(torch.device("cpu"), 2) for _ in range(3))
+    edges = {}
     x = torch.randn(8, c.hidden_size)
     for owner, rows, pages in [(a, x[:3], [18, 2]), (b, x[3:7], [6, 14])]:
         slots = torch.tensor([p+j for p in pages for j in range(2)][:len(rows)])
-        view = plan([[owner]], [owner], [len(rows)], slots.tolist(), True)
+        view = plan([[owner]], [owner], [len(rows)], slots.tolist(), True, edges)
         actual.forward_paged(rows, rotary, pool, 0, raw, slots, view)
         owner.grow_pages(torch.tensor(pages), len(rows))
     # The last explicit token and implicit self both have distance zero to q.
     slots = torch.tensor([26])
-    v = plan([[a, b]], [outside], [1], [26], False)
+    v = plan([[a, b]], [outside], [1], [26], False, edges)
     y = actual.forward_paged(x[-1:], rotary, pool, 0, raw, slots, v)
     positions = torch.tensor([0, 1, 2, 3, 4, 5, 6, 6])
     phases = rotary(x, positions[None, None])
@@ -157,9 +187,8 @@ def test_ngram_loader_preserves_fp8_bytes_and_numeric_shard_order(tmp_path):
     assert torch.equal(weight.view(torch.uint8), rows.view(torch.uint8))
 
 
-@pytest.mark.parametrize("share_key_frame", [False, True])
 @torch.inference_mode()
-def test_image_positions_in_sparse_groups_and_across_a_shared_boundary(share_key_frame):
+def test_image_positions_in_sparse_groups_and_across_a_shared_boundary():
     """Compare the paged, view-relative QSA to HF over the entire image history."""
     from minisgl.models.qwen4_exp_qsa import geometry
 
@@ -167,7 +196,7 @@ def test_image_positions_in_sparse_groups_and_across_a_shared_boundary(share_key
     c = config()
     c._attn_implementation = "eager"
     reference, actual = hf.Qwen4ExpTextAttention(c, 1), SharedQSA(c, 1)
-    actual.load_state_dict(reference.state_dict())
+    load_shared_qsa(actual, reference.state_dict())
     rotary, pool = hf.Qwen4ExpTextRotaryEmbedding(c), Pool()
     index_pool = torch.empty(32, c.indexer_head_dim)
     coords = torch.empty(32, 3, dtype=torch.int32)
@@ -178,6 +207,7 @@ def test_image_positions_in_sparse_groups_and_across_a_shared_boundary(share_key
                         [0,1,1,2,2,2,2,3,3,4,5,6,7],
                         [0,1,2,1,2,1,2,1,2,4,5,6,7]]).T
     prefix, tail = (CacheBlock(torch.device("cpu"), 1) for _ in range(2))
+    edges = {}
     slots = torch.randperm(32)[:len(x)]
     for start, stop, chain, block, offset in ((0, 9, [prefix], prefix, 0),
                                                (9, 13, [prefix, tail], tail, 4)):
@@ -187,12 +217,10 @@ def test_image_positions_in_sparse_groups_and_across_a_shared_boundary(share_key
         batch = SimpleNamespace(reqs=[SimpleNamespace(extend_len=len(out))],
                                 is_prefill=True, out_loc=out)
         ar = SimpleNamespace(cache_structure=[chain], write_to=[block])
-        views = build_views(batch, ar, None, rope_pool=coords, write_pos=local, ratio=2,
-                            share_key_frame=share_key_frame)
+        views = build_views(batch, ar, None, edges, rope_pool=coords, write_pos=local, ratio=2)
         layouts = [geometry(view, 2, coords) for view in views]
-        assert layouts[0].common_key_frame == share_key_frame
         y = actual.forward_paged(x[start:stop], rotary, pool, 0, index_pool, out,
-                                 views, layouts, write_pos=attention_key_positions(views, local))
+                                 views, layouts, write_pos=local)
         mask = hf_indexer_mask(reference.indexer, x[:stop])
         phases = rotary(x, pos[:stop].T[:, None])
         expected, _ = reference(x[None, :stop], phases, mask)
@@ -209,10 +237,11 @@ def test_shared_keys_can_move_to_a_different_rope_frame():
     c = config()
     c._attn_implementation = "eager"
     ref, actual = hf.Qwen4ExpTextAttention(c, 1), SharedQSA(c, 1)
-    actual.load_state_dict(ref.state_dict())
+    load_shared_qsa(actual, ref.state_dict())
     rotary, pool = hf.Qwen4ExpTextRotaryEmbedding(c), Pool()
     groups = torch.empty(32, c.indexer_head_dim)
     prefix, shared, tail = [CacheBlock(torch.device("cpu"), 1) for _ in range(3)]
+    edges = {}
     rows = torch.randn(9, c.hidden_size)
     for lo, hi, blocks, block in ((0, 3, [prefix], prefix), (3, 8, [prefix, shared], shared),
                                    (8, 9, [shared, tail], tail)):
@@ -220,35 +249,34 @@ def test_shared_keys_can_move_to_a_different_rope_frame():
         local = torch.arange(hi - lo)
         batch = SimpleNamespace(reqs=[SimpleNamespace(extend_len=len(slots))], is_prefill=True, out_loc=slots)
         ar = SimpleNamespace(cache_structure=[blocks], write_to=[block])
-        views = build_views(batch, ar, None, share_key_frame=True)
+        views = build_views(batch, ar, None, edges)
         layouts = [geometry(views[0], c.indexer_compress_ratio)]
-        assert layouts[0].common_key_frame == (lo != 8)
         y = actual.forward_paged(rows[lo:hi], rotary, pool, 0, groups, slots, views, layouts,
-                                 write_pos=attention_key_positions(views, local))
+                                 write_pos=local)
         block.grow_pages(slots, len(slots))
-    assert shared.key_rope_origin == 3
-    assert tail.key_rope_origin == 5
     seq = rows[3:]
     phases = rotary(seq, torch.arange(len(seq))[None, None])
     expected, _ = ref(seq[None], phases, hf_indexer_mask(ref.indexer, seq))
     torch.testing.assert_close(y[0], expected[0, -1], atol=2e-6, rtol=2e-6)
 
 
-@pytest.mark.parametrize("in_place", [False, True])
-def test_join_translates_only_copied_right_keys(in_place):
-    from unittest.mock import Mock
-    from minisgl.shared_cache.session import SharedCacheSession
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FLA dispatch")
+@pytest.mark.parametrize("workers", [1, 2])
+def test_qwen4_decode_uses_scalar_beta_per_head(workers):
+    from minisgl.models.qwen3_5_delta import _recurrent_delta
 
-    left, right, fresh = [CacheBlock(torch.device("cpu")) for _ in range(3)]
-    left.key_rope_origin, right.key_rope_origin = 4, 11
-    destination = left if in_place else fresh
-    session = SimpleNamespace(_shift_keys_=Mock())
-    SharedCacheSession._join_key_frames(session, destination, left, right, 7, 5, 3)
-    assert destination.key_rope_origin == 4 and right.key_rope_origin == 11
-    session._shift_keys_.assert_called_once_with(block=destination, start=7, num_tokens=5, position_shift=-4)
-    session._shift_keys_.reset_mock()
-    SharedCacheSession._join_key_frames(session, destination, left, right, 0, 5, 0)
-    assert destination.key_rope_origin == 11
-    session._shift_keys_.assert_not_called()
-    destination.clear()
-    assert destination.key_rope_origin == 0
+    heads, dim = 8, 128
+    q = torch.zeros(workers, 1, heads, dim, dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = 1
+    v = torch.ones_like(q)
+    g = torch.full(q.shape[:-1], -0.5, dtype=torch.float32, device=q.device)
+    beta = torch.arange(heads, dtype=q.dtype, device=q.device).expand(workers, 1, heads) / heads
+    initial = torch.zeros(workers, heads, dim, dim, dtype=torch.float32, device=q.device)
+    out, final = _recurrent_delta(q, q, v, g, beta, initial)
+    # One-hot keys and a zero initial state write beta * v into the first
+    # state row. The normalization epsilon accounts for the small FP32 error.
+    expected_state = torch.zeros_like(initial)
+    expected_state[:, :, 0, :] = beta[:, 0, :, None].float()
+    torch.testing.assert_close(final, expected_state, rtol=2e-5, atol=1e-6)
+    expected_out = (beta[..., None].float() / dim**0.5).expand_as(out).to(out.dtype)
+    torch.testing.assert_close(out, expected_out, rtol=0, atol=0)

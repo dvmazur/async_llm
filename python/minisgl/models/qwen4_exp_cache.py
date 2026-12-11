@@ -1,12 +1,38 @@
 """Flash-Next shared-cache views with per-token text and image RoPE coordinates."""
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
+from minisgl.attention import BaseAttnMetadata
+from minisgl.shared_cache.attention import SharedCacheAttention
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextAttention, Qwen4ExpTextNGramEmbedding, Qwen4ExpTextPLELayer,
 )
 
 from .qwen4_exp_qsa import Segment, Write, attend_views, geometry, rotate, store_groups
+
+
+@dataclass
+class QSABatchMetadata(BaseAttnMetadata):
+    last_indices: torch.Tensor
+
+    def get_last_indices(self, bs):
+        return self.last_indices[:bs]
+
+
+class SharedQSAPlanning(SharedCacheAttention):
+    """FA3 consumes the selected slots directly. Only the LM head needs eager batch metadata."""
+
+    def prepare_prefill_batch(self, specs, graph_buffers=None):
+        if graph_buffers is not None:
+            return super().prepare_prefill_batch(specs, graph_buffers)
+        ends = list(accumulate(spec.num_new for spec in specs))
+        return QSABatchMetadata(torch.tensor([end - 1 for end in ends], device=self.device))
+
+    def prepare(self, group, new_page_for_block, new_token_slots, graph_buffers=None):
+        if graph_buffers is not None:
+            return super().prepare(group, new_page_for_block, new_token_slots, graph_buffers)
+        return QSABatchMetadata(torch.arange(group.num_workers, device=self.device))
 
 
 @dataclass
@@ -20,15 +46,9 @@ class TokenView:
     write: Write | None = None
 
 
-def attention_key_positions(views, positions):
-    if any(view.write.key_origin for view in views):
-        return torch.cat([positions[view.rows] + view.write.key_origin for view in views])
-    return positions
-
-
-def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, write_pos=None, ratio=4,
-                share_key_frame=False):
-    """Take a snapshot before the session publishes growth of the write blocks."""
+def build_views(batch, ar, page_table, edges_by_id, *,
+                rope_pool=None, write_pos=None, ratio=4):
+    """Resolve read slots using the old block lengths and every write in this forward."""
     outputs = batch.out_loc.long()
     sizes = ([req.extend_len for req in batch.reqs] if batch.is_prefill
              else [1] * len(batch.reqs))
@@ -40,7 +60,7 @@ def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, wr
         for req, size in zip(batch.reqs, sizes, strict=True):
             slots = page_table[req.table_idx, :req.cached_len + size].long()
             pos = torch.arange(req.cached_len, len(slots), device=slots.device)
-            edges = request_edges.setdefault(req.table_idx, {}) if request_edges is not None else {}
+            edges = edges_by_id.setdefault(req.table_idx, {})
             rows = slice(start, start + size)
             write = Write(rows, req.cached_len, edges)
             if rope_pool is not None:
@@ -52,14 +72,6 @@ def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, wr
         return views
 
     writes = dict(zip(ar.write_to, outputs.split(sizes), strict=True))
-    if share_key_frame:
-        # Establish origins before assembling views: another worker may read
-        # a block that receives its first token in this same forward.
-        for blocks, writer in zip(ar.cache_structure, ar.write_to, strict=True):
-            if writer.num_tokens == 0:
-                before = blocks[:blocks.index(writer)] if writer in blocks else ()
-                writer.key_rope_origin = sum(block.mrope_span + len(writes.get(block, ()))
-                                             for block in before)
     start = 0
     views = []
     for blocks, writer, size in zip(ar.cache_structure, ar.write_to, sizes, strict=True):
@@ -69,8 +81,7 @@ def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, wr
             old = block.token_slots_tensor().long()
             segment_slots = torch.cat((old, writes[block])) if block in writes else old
             parts.append(segment_slots)
-            segments.append(Segment(segment_slots, block.qsa_edges, rope_offset=rope_offset,
-                                    key_origin=block.key_rope_origin if share_key_frame else None))
+            segments.append(Segment(segment_slots, edges_by_id.setdefault(block.block_id, {}), rope_offset=rope_offset))
             rope_offset += block.mrope_span + (len(writes[block]) if block in writes else 0)
             preceding.append(old)
             if block in writes:
@@ -79,8 +90,7 @@ def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, wr
         length = sum(map(len, parts))
         if writer not in blocks:
             parts.append(writes[writer])
-            segments.append(Segment(writes[writer], writer.qsa_edges, writer.mrope_span, True,
-                                    key_origin=writer.key_rope_origin if share_key_frame else None))
+            segments.append(Segment(writes[writer], edges_by_id.setdefault(writer.block_id, {}), writer.mrope_span, True))
         slots = torch.cat(parts)
         # SharedCacheAttention rotates a decode query at the last position in
         # its explicit view. An implicit self key has relative distance zero.
@@ -88,8 +98,7 @@ def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, wr
         pos = torch.arange(end - size, end, device=outputs.device)
         history = torch.cat(preceding) if preceding else outputs[:0]
         rows = slice(start, start + size)
-        write = Write(rows, writer.num_tokens, writer.qsa_edges,
-                      key_origin=writer.key_rope_origin if share_key_frame else 0)
+        write = Write(rows, writer.num_tokens, edges_by_id.setdefault(writer.block_id, {}))
         if rope_pool is not None:
             if batch.is_prefill:
                 # Prefill writes the final segment, in its own local frame.
@@ -105,6 +114,13 @@ def build_views(batch, ar, page_table, request_edges=None, *, rope_pool=None, wr
 
 class SharedQSA(Qwen4ExpTextAttention):
     """Paged, block-relative sparse attention. The per-forward geometry is shared by layers."""
+    def __init__(self, config, layer_idx):
+        super().__init__(config, layer_idx)
+        self.qkv_sizes = (self.q_proj.out_features, self.k_proj.out_features, self.v_proj.out_features)
+        self.qkv_proj = torch.nn.Linear(config.hidden_size, sum(self.qkv_sizes),
+                                        bias=self.q_proj.bias is not None)
+        del self.q_proj, self.k_proj, self.v_proj
+
     def forward_paged(self, x, rotary, pool, kv_idx, index_keys, out_loc, views, layouts=None, write_pos=None):
         if layouts is None:
             # Direct single-sequence callers can supply just a view and physical slots.
@@ -122,15 +138,16 @@ class SharedQSA(Qwen4ExpTextAttention):
         if write_pos is None:
             write_pos = torch.cat([torch.arange(w.old_length, w.old_length + w.rows.stop - w.rows.start,
                                                 device=x.device) for w in writes])
-        k = self.k_norm(self.k_proj(x).view(shape))
+        q_gate, k, v = self.qkv_proj(x).split(self.qkv_sizes, dim=-1)
+        k = self.k_norm(k.view(shape))
         k_pool.index_copy_(0, out_loc, rotate(k, rotary, write_pos))
-        v_pool.index_copy_(0, out_loc, self.v_proj(x).view(shape))
+        v_pool.index_copy_(0, out_loc, v.view(shape))
         indexer = self.indexer
         iq, raw = self.indexer.index_qk_proj(x).split(
             (indexer.index_n_heads * indexer.index_head_dim, indexer.index_head_dim), dim=-1)
         iq = indexer.q_layernorm(iq.view(len(x), indexer.index_n_heads, indexer.index_head_dim))
         store_groups(indexer, rotary, raw, out_loc, writes, index_keys, kv_idx)
-        query, gate = self.q_proj(x).view(len(x), -1, self.head_dim * 2).chunk(2, -1)
+        query, gate = q_gate.view(len(x), -1, self.head_dim * 2).chunk(2, -1)
         output = attend_views(indexer, rotary, self.q_norm(query), iq, views, layouts, index_keys,
                               kv_idx, k_pool, v_pool, self.scaling)
         return self.o_proj(output.reshape(len(x), -1) * gate.reshape(len(x), -1).sigmoid())

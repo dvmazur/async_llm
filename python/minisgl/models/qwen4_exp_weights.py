@@ -7,7 +7,7 @@ import torch
 from safetensors import safe_open
 
 
-def load_ram_tables(directory, config):
+def load_ram_tables(directory, config, *, consumed_shards=None):
     directory = Path(directory)
     mapping = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     tables = {}
@@ -35,4 +35,6 @@ def load_ram_tables(directory, config):
                     raise ValueError(f"Expected E4M3 PLE weights in {name}")
                 table[offset:offset + len(rows)].copy_(rows)
                 offset += len(rows)
+        if consumed_shards is not None:
+            consumed_shards.update(name for _, _, name in parts)
         yield prefix.replace("model.language_model.", "model.", 1) + ".weight", table

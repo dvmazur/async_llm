@@ -35,6 +35,7 @@ def load_model(source):
         dtype=torch.float32,
         device_map="cuda",
         attn_implementation="eager",
+        use_kernels=False,
         local_files_only=True,
     )
     assert model.config.model_type == "qwen3_5"

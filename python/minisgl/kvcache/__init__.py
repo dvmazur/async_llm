@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
 
-from minisgl.utils import Registry
+from minisgl.utils import Registry, div_even
 
 if TYPE_CHECKING:
     import torch
@@ -17,6 +17,7 @@ from .base import (
 )
 from .gdn_pool import GDNStatePool
 from .page_allocator import PageAllocator
+from .mha_pool import KVCacheLayout, MHAKVCache, PageTensor
 
 
 class CacheManagerCreator(Protocol):
@@ -26,30 +27,29 @@ class CacheManagerCreator(Protocol):
 SUPPORTED_CACHE_MANAGER = Registry[CacheManagerCreator]("Cache Manager")
 
 
+def kvcache_layout(config: ModelConfig, page_size: int, dtype: torch.dtype, tp_size: int,
+                   *, hf_config=None) -> KVCacheLayout:
+    from minisgl.models.register import resolve_model_class, uses_qwen4_adapter
+
+    heads = div_even(config.num_kv_heads, tp_size, allow_replicate=True)
+    kv = PageTensor((2, config.num_kv_layers), (heads, config.head_dim), dtype)
+    architecture = config.architectures[0] if config.architectures else None
+    if uses_qwen4_adapter(architecture):
+        return resolve_model_class(architecture).kv_cache_layout(config, page_size, kv, hf_config)
+    return KVCacheLayout(MHAKVCache, page_size, {"kv": kv})
+
+
 def create_kvcache_pool(
     model_config: ModelConfig,
     num_pages: int,
     page_size: int,
     dtype: torch.dtype,
     device: torch.device,
+    *, hf_config=None,
 ) -> BaseKVCachePool:
-    from .mha_pool import MHAKVCache  # TODO: support other variants (e.g. MLA)
+    from minisgl.distributed import get_tp_info
 
-    pool_cls, extra = MHAKVCache, {}
-    if model_config.qwen4_text is not None:
-        from .qsa_pool import QSAPool
-        pool_cls, extra = QSAPool, {"hf": model_config.qwen4_text}
-    return pool_cls(
-        **extra,
-        num_kv_heads=model_config.num_kv_heads,
-        num_pages=num_pages,
-        page_size=page_size,
-        # Hybrid models (e.g. Qwen3.5) only KV-cache their full-attention layers.
-        num_layers=model_config.num_kv_layers,
-        head_dim=model_config.head_dim,
-        device=device,
-        dtype=dtype,
-    )
+    return kvcache_layout(model_config, page_size, dtype, get_tp_info().size, hf_config=hf_config).allocate(num_pages, device)
 
 
 @SUPPORTED_CACHE_MANAGER.register("naive")
@@ -72,6 +72,7 @@ def create_prefix_cache(device: torch.device, type: str) -> BasePrefixCache:
 
 __all__ = [
     "create_kvcache_pool",
+    "kvcache_layout",
     "create_prefix_cache",
     "BaseKVCachePool",
     "BaseCacheHandle",

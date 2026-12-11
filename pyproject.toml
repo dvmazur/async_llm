@@ -7,7 +7,7 @@ name = "minisgl"
 version = "0.1.0"
 description = "What is this?"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -15,7 +15,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -28,7 +27,10 @@ dependencies = [
     "ninja",
     "torch==2.13.0+cu130",
     "torchvision==0.28.0+cu130",
-    "transformers>=5.12.0,<=6",
+    "transformers>=5.26.0,<6",
+    # Imports used by the tokenizer module shipped with the Qwen4 processor.
+    "tiktoken>=0.14",
+    "xgrammar>=0.2.7",
     "flashinfer-python==0.6.17",
     # GDN graph adapters call internal FLA JIT bodies; upgrade only with adapter tests.
     # This release also pins its kernel package, fla-core, to exactly 0.5.2.
@@ -49,7 +51,7 @@ dependencies = [
 
 [project.optional-dependencies]
 training = [
-    "peft>=0.22.0,<0.23; python_version >= '3.11'",
+    "peft>=0.22.0,<0.23",
 ]
 dev = [
     "pytest>=6.0",
@@ -90,7 +92,7 @@ where = ["python"]
 
 [tool.black]
 line-length = 100
-target-version = ['py310']
+target-version = ['py311']
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -107,7 +109,7 @@ extend-exclude = '''
 '''
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 lint.select = [
     "W",  # pycodestyle warnings
@@ -146,7 +148,7 @@ addopts = [
 ]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

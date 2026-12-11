@@ -134,8 +134,8 @@ class Qwen3_5Model(BaseOP):
 class Qwen3_5ForCausalLM(BaseLLMModel):
     model_cls = Qwen3_5Model
 
-    def __init__(self, config: ModelConfig):
-        self.model = self.model_cls(config)
+    def __init__(self, config: ModelConfig, *, model=None):
+        self.model = self.model_cls(config) if model is None else model
         self.lm_head = ParallelLMHead(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,

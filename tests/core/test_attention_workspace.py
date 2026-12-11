@@ -92,8 +92,8 @@ def test_large_decode_catalogue_plans_and_replays(heads, kv_heads, dim, with_pre
     if with_prefill:
         profiles.append(SharedPrefillAttentionBuffers(attention, 4, 3, 128, 256, slots[:4]))
     requirements = [r for p in profiles for r in p.workspace_requirements()]
-    # FlashInfer's size estimate varies by GPU and release. Exercise growth
-    # even when the production 128 MiB initial arena fits this catalogue.
+    # Dangerous! FlashInfer's estimate varies by GPU and release. Start below
+    # the measured requirement so a smaller estimate still exercises growth.
     required = max(r[1] for r in requirements)
     if required:
         attention._workspace = attention._workspace[:required - 1]

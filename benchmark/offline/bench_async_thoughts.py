@@ -267,9 +267,9 @@ def main():
     if args.users < max(args.concurrency):
         parser.error("users must cover all requested concurrency levels")
     args.out.mkdir(parents=True, exist_ok=True)
+
     torch.manual_seed(1)
     llm = AsyncLLM(args.model, quantization="fp8", dtype=torch.bfloat16,
-                   trust_remote_code="Qwen4-35B" in args.model,
                    attention_backend="fi", max_seq_len_override=1024,
                    max_running_req=args.reserved_request_slots, shared_gdn_bf16_state=args.bf16_gdn_state,
                    max_prefill_rows=256, page_size=16, num_page_override=512,

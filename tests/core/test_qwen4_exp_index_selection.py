@@ -8,8 +8,31 @@ pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
 
 from minisgl.models.qwen4_exp_cache import TokenView
 from minisgl.models.qwen4_exp_qsa import (
-    Segment, Write, geometry, score_groups, segment_table, selected_positions, store_groups,
+    Segment, Write, geometry, score_groups, segment_table, segmented_attention, selected_positions, store_groups,
 )
+
+
+def test_fa3_merge_uses_softmax_mass_and_ignores_empty_segments():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires the Hopper FA3 backend")
+    # Dangerous! Near-equal segment scores can hide an incorrect LSE log base.
+    # Constant values per segment give an exact, independent softmax reference.
+    q = torch.zeros(3, 4, 128, dtype=torch.bfloat16, device="cuda")
+    q[:, ::2, 0] = 2
+    q[:, 1::2, 0] = -2
+    k = q.new_zeros((6, 1, 128))
+    v = torch.full_like(k, -1)
+    k[[1, 4], :, 0] = 1
+    v[[1, 4]] = 2
+    # Slot 5 only occurs in padding and the empty segment.
+    k[5, :, 0] = 16
+    v[5] = 32
+    table = torch.tensor([[0, 3, 2], [4, 1, 5], [5, 5, 5]], dtype=torch.int32, device="cuda")
+    counts = torch.tensor([3, 2, 0], dtype=torch.int32, device="cuda")
+    actual = segmented_attention(q, k, v, table, counts, segments=3, scale=1.0)
+    mass = 2 * torch.exp(q[1, :, :1].double())
+    expected = ((-3 + 2 * mass) / (3 + mass)).to(q.dtype)
+    torch.testing.assert_close(actual, expected.expand_as(actual), rtol=0, atol=0)
 
 
 class IdentityRotary:
@@ -112,13 +135,11 @@ def test_topk_boundary_ties():
 
 @pytest.mark.parametrize("image_prefix", [False, True])
 def test_merge_and_append_rebuild_crossing_index_windows(image_prefix):
-    from minisgl.models.qwen4_exp import FlashNextTextModel
+    from minisgl.kvcache.qsa_pool import QSAPool
 
     ratio, dim = 4, 8
     idx = SimpleNamespace(compress_ratio=ratio, index_head_dim=dim, k_layernorm=lambda x: x)
     rotary = IdentityRotary()
-    layer = SimpleNamespace(_is_linear=False, _kv_idx=0, self_attn=SimpleNamespace(module=SimpleNamespace(indexer=idx)))
-    model = SimpleNamespace(layers=SimpleNamespace(op_list=[layer]), _rotary=rotary)
     raw = torch.arange(13*dim, dtype=torch.float32).reshape(13, dim)
     physical = torch.randperm(13, generator=torch.Generator().manual_seed(3))
     groups, (a, b) = build_blocks(raw, [5, 8], physical, idx, rotary)
@@ -130,18 +151,59 @@ def test_merge_and_append_rebuild_crossing_index_windows(image_prefix):
     left_span = int(left_coords.max()) + 1
     right_coords = torch.arange(8)[:, None].expand(-1, 3)
     coords = torch.cat((left_coords, right_coords))
-    pool = SimpleNamespace(index_keys=target_pool, rope_positions=coords)
-    dest = SimpleNamespace(qsa_edges={}, token_slots_tensor=lambda: torch.arange(13))
-    FlashNextTextModel.merge_index_blocks(model, pool, dest,
-                                         SimpleNamespace(qsa_edges=a.edges),
-                                         SimpleNamespace(qsa_edges=b.edges), 5, 8, left_span=left_span)
+    pool = SimpleNamespace(index_keys=target_pool, rope_positions=coords, indexers=[idx], rotary=rotary,
+                           block_edges={0: a.edges, 1: b.edges})
+    dest = SimpleNamespace(block_id=2, num_tokens=13, token_slots_tensor=lambda: torch.arange(13))
+    left = SimpleNamespace(block_id=0, mrope_span_override=left_span if image_prefix else None)
+    right = SimpleNamespace(block_id=1, num_tokens=8)
+    QSAPool.merge_blocks(pool, dest, left, right)
     assert torch.equal(coords, torch.cat((left_coords, right_coords + left_span)))
     expected = raw.unfold(0, ratio, 1).mean(-1)
     torch.testing.assert_close(target_pool[0, ratio-1:13], expected)
     extra = -torch.ones(2, dim)
     store_groups(idx, rotary, extra, torch.arange(13, 15),
-                 [Write(slice(0, 2), 13, dest.qsa_edges)], target_pool[0], 0)
+                 [Write(slice(0, 2), 13, pool.block_edges[dest.block_id])], target_pool[0], 0)
     torch.testing.assert_close(target_pool[0, ratio-1:15], torch.cat((raw, extra)).unfold(0,ratio,1).mean(-1))
+
+
+def test_qsa_self_append_and_release_share_no_edge_state():
+    from minisgl.kvcache import PageAllocator
+    from minisgl.kvcache.mha_pool import KVCacheLayout, PageTensor
+    from minisgl.kvcache.qsa_pool import QSAPool
+    from minisgl.shared_cache.session import SharedCacheSession
+
+    device, dtype = torch.device("cpu"), torch.float32
+    session = SharedCacheSession.__new__(SharedCacheSession)
+    session.device, session.page_size, session.sc_gdn = device, 4, None
+    session.page_allocator = PageAllocator(8, 4, device)
+    session.sc_attn = SimpleNamespace(_rope=lambda keys, shift: keys)
+    kv = PageTensor((2, 1), (1, 4), dtype)
+    pool = KVCacheLayout(QSAPool, 4, {"kv": kv, **QSAPool.slot_layout(1, 4, [], 0, dtype)}).allocate(8, device)
+    session.kv_cache = pool
+    indexer = SimpleNamespace(compress_ratio=4, k_layernorm=lambda x: x)
+    pool.indexers, pool.rotary = [indexer], IdentityRotary()
+    block = session.create_block()
+    raw = torch.arange(20, dtype=dtype).reshape(5, 4)
+    positions = torch.tensor([[0, 0, 0], [1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2]])
+    block.grow_pages(session.page_allocator.alloc_pages(2), len(raw))
+    block.mrope_span_override = 3
+    slots = block.token_slots_tensor().long()
+    pool.rope_positions[slots] = positions.int()
+    edges = pool.block_edges.setdefault(block.block_id, {})
+    store_groups(indexer, pool.rotary, raw, slots, [Write(slice(0, 5), 0, edges)], pool.index_keys[0], 0)
+
+    other = session.merge_blocks(block, block)
+    session.append_block(block, block)
+    for joined in (other, block):
+        slots = joined.token_slots_tensor().long()
+        torch.testing.assert_close(pool.rope_positions[slots], torch.cat([positions, positions+3]).int())
+        expected = raw.repeat(2, 1).unfold(0, 4, 1).mean(-1)
+        torch.testing.assert_close(pool.index_keys[0, slots[3:]], expected)
+    session.free_block(block)
+    assert block.block_id not in pool.block_edges
+    torch.testing.assert_close(pool.block_edges[other.block_id][0][1], raw[-3:])
+    session.free_block(other)
+    assert not pool.block_edges and session.page_allocator.num_free_pages == 8
 
 
 @pytest.mark.parametrize("requested_size", [0, 4])
@@ -149,7 +211,11 @@ def test_qsa_graph_limit_is_owned_by_launch_config(requested_size, monkeypatch):
     import minisgl.distributed.info as dist
     monkeypatch.setattr(dist, "_TP_INFO", dist.DistributedInfo(0, 1))
     from minisgl.engine.engine import _adjust_config
-    config = SimpleNamespace(model_config=SimpleNamespace(qwen4_text=object(), is_hybrid=True, is_moe=True),
+    from minisgl.models.config import ModelConfig
+    from tests.core.test_qwen4_exp_shared_forward import config as hf_config
+
+    # Dangerous! A family-specific graph override would silently ignore the launch setting.
+    config = SimpleNamespace(model_config=ModelConfig.from_hf(hf_config()),
                              attention_backend="fi", moe_backend="fused", cuda_graph_max_bs=requested_size)
     _adjust_config(config)
     assert config.cuda_graph_max_bs == requested_size

@@ -26,13 +26,17 @@ def _check_chat_template_inplace(tokenizer: PreTrainedTokenizerBase, model_path)
             pass
     return tokenizer
 
-def load_tokenizer(model_path: str, *, trust_remote_code: bool = False) -> PreTrainedTokenizerBase:
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
+def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
     _check_chat_template_inplace(tokenizer, model_path)
     return tokenizer
 
-def load_processor(model_path: str, *, trust_remote_code: bool = False):
-    processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=trust_remote_code)
+def load_processor(model_path: str):
+    # Only Qwen4-35B uses the processor and tokenizer shipped with the checkpoint.
+    if _load_hf_config(model_path).model_type == "qwen4_moe":
+        processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+    else:
+        processor = AutoProcessor.from_pretrained(model_path)
     _check_chat_template_inplace(processor.tokenizer, model_path)
     return processor
 

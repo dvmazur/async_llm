@@ -8,7 +8,7 @@ import sys
 
 import torch
 
-from .qwen38_forward import trust_checkpoint_processor
+from .qwen4_exp_forward import trust_checkpoint_processor
 
 from .sglang_capture import capture_directory, generate, install_observer
 
@@ -41,7 +41,7 @@ def fixture_manifest(output):
 
 @torch.inference_mode()
 def transformers_worker(model_path, output):
-    from .qwen38_reference import load_transformers
+    from .qwen4_exp_reference import load_transformers
     model = load_transformers(model_path)
     for length in LENGTHS:
         for i, (ids, teacher) in enumerate(cases(length)):
@@ -99,7 +99,7 @@ if __name__ == "__main__":
     args.output.mkdir(parents=True, exist_ok=True)
     fixture_manifest(args.output)
     if args.engine == "mini":
-        from .qwen38_long_mini import run_mini
+        from .qwen4_exp_long_mini import run_mini
         asyncio.run(run_mini(args.model, args.output))
     else:
         {"sglang": sglang_worker, "transformers": transformers_worker}[args.engine](args.model, args.output)

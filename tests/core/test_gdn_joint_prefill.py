@@ -79,22 +79,13 @@ def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk
     targets[0].linear_affine[0] = (torch.randn(1, heads, dk, dk, device='cuda')*.1,
                                    torch.randn(1, heads, dv, dk, device='cuda')*.1)
     calls = []
-    short = rows == 64
-    reference = fla.fused_recurrent_gated_delta_rule if short else fla.chunk_gated_delta_rule
-    owner, name = (fla, 'fused_recurrent_gated_delta_rule') if short else (module, 'chunk_gdn')
-    original = getattr(owner, name)
+    chunk = module.chunk_gdn
 
     def observed(*args, **kwargs):
-        if short:
-            assert kwargs['cu_seqlens'] is buf.cu and kwargs['use_qk_l2norm_in_kernel']
-            state = kwargs['initial_state']
-        else:
-            assert kwargs['skip_empty_states']
-            state = args[5]
-        calls.append((args[2].dtype, args[2].shape[-1], state.dtype, kwargs['output_final_state']))
-        return original(*args, **kwargs)
+        calls.append((args[2].dtype, args[2].shape[-1], args[5].dtype, kwargs))
+        return chunk(*args, **kwargs)
 
-    monkeypatch.setattr(owner, name, observed)
+    monkeypatch.setattr(module, 'chunk_gdn', observed)
     monkeypatch.setattr(buf, 'capture_prefill', lambda *a, **k: pytest.fail('second capture pass'))
 
     def body():
@@ -111,11 +102,13 @@ def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = body()
-    assert calls == [(dtype, dv+dk+dv, state_dtype, True)]*2
+    # Dangerous! Both capacities must capture the same single FLA path with the original options.
+    assert calls == [(dtype, dv+dk+dv, state_dtype,
+                      {'output_final_state': True, 'skip_empty_states': True})]*2
     buf.publish(False)
     scratch_ptrs = (buf.joint_initial.data_ptr(), buf.joint_values.data_ptr())
 
-    layouts = ([31, 33], [1], [7, 5, 9], [64], []) if short else ([63, 65], [1], [7, 5, 9], [138, 91], [])
+    layouts = ([31, 33], [1], [7, 5, 9], [64], []) if rows == 64 else ([63, 65], [1], [7, 5, 9], [138, 91], [])
     for lengths in layouts:
         active = targets[:len(lengths)]
         buf.chunk_indices.fill_(2**30)
@@ -136,10 +129,10 @@ def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk
             section = slice(start, start+length)
             values = torch.cat([v[None, section], torch.zeros(1, length, heads, dk, device='cuda', dtype=dtype),
                                 v[None, section]], -1)
-            result, final = reference(
+            result, final = fla.chunk_gated_delta_rule(
                 q[None, section], k[None, section], values, g=g[None, section], beta=beta[None, section].float(),
                 initial_state=state, output_final_state=True, use_qk_l2norm_in_kernel=True)
-            core, _ = reference(
+            core, _ = fla.chunk_gated_delta_rule(
                 q[None, section], k[None, section], v[None, section], g=g[None, section],
                 beta=beta[None, section].float(), initial_state=initial[worker:worker+1],
                 output_final_state=True, use_qk_l2norm_in_kernel=True)

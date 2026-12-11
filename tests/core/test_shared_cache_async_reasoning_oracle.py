@@ -66,7 +66,6 @@ os.environ.setdefault("USE_TORCH_COMPILE", "0")
 
 import gc
 import sys
-from functools import partial
 from typing import List
 
 import pytest
@@ -74,7 +73,7 @@ import torch
 
 # AsyncReasoning is cloned locally; add the repo root to sys.path so
 # `import shared_cache` finds yandex-research/AsyncReasoning's package.
-_ASYNC_REASONING_ROOT = "/home/dvmazur/AsyncReasoning"
+_ASYNC_REASONING_ROOT = os.environ.get("ASYNC_REASONING_ROOT", "/home/dvmazur/AsyncReasoning")
 if _ASYNC_REASONING_ROOT not in sys.path:
     sys.path.insert(0, _ASYNC_REASONING_ROOT)
 
@@ -95,7 +94,7 @@ def _patched_cache_init(self, *args, **kwargs):
 
 
 def _supply_cache_metadata(model, args, kwargs):
-    # Transformers 5 stopped forwarding RoPE metadata to Cache.update.
+    # Dangerous! Transformers 5 stopped forwarding RoPE metadata to Cache.update.
     # AsyncReasoning uses the original worker positions to rebase each write.
     view = kwargs["past_key_values"]
     # The view stores blocks outside DynamicCache.layers. The legacy manager's
@@ -105,9 +104,12 @@ def _supply_cache_metadata(model, args, kwargs):
     view.get_mask_sizes = lambda query_length, layer_idx: (key_length, 0)
     view.get_query_offset = lambda layer_idx=0: query_start
     cos, sin = model.model.rotary_emb(model.get_input_embeddings().weight, kwargs["position_ids"])
-    view.update = partial(type(view).update, view, cache_kwargs={
-        "cos": cos, "sin": sin, "cache_position": kwargs["cache_position"],
-    })
+    metadata = {"cos": cos, "sin": sin, "cache_position": kwargs["cache_position"]}
+
+    def update(keys, values, layer_idx, **forward_kwargs):
+        return type(view).update(view, keys, values, layer_idx, cache_kwargs=metadata)
+
+    view.update = update
 
 
 class _LegacyLayerListProxy:
@@ -181,7 +183,11 @@ def legacy_cache_api():
         if "default" not in ROPE_INIT_FUNCTIONS:
             from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
 
-            patch.setitem(ROPE_INIT_FUNCTIONS, "default", Qwen2RotaryEmbedding.compute_default_rope_parameters)
+            def default_rope(config, device=None, **kwargs):
+                inv_freq, scale = Qwen2RotaryEmbedding.compute_default_rope_parameters(config, device=device, **kwargs)
+                return inv_freq.to(device), scale
+
+            patch.setitem(ROPE_INIT_FUNCTIONS, "default", default_rope)
         yield
 
 E2E_MODEL_PATH = os.environ.get("MINISGL_E2E_MODEL", "")
@@ -435,6 +441,7 @@ def hf_model(engine_and_session):
         pytest.skip("e2e tests disabled")
     model = transformers.AutoModelForCausalLM.from_pretrained(
         E2E_MODEL_PATH,
+        use_kernels=False,
         torch_dtype=torch.bfloat16,
         attn_implementation="eager",
         device_map="cuda:0",

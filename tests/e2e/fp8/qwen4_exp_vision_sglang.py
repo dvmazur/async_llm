@@ -1,10 +1,11 @@
 """Independent SGLang control using the precise token IDs and pixel tensors of the HF oracle."""
+import json
 import sys
 from pathlib import Path
 
 import torch
 
-from .qwen38_forward import trust_checkpoint_processor
+from .qwen4_exp_forward import trust_checkpoint_processor
 
 from .sglang_capture import capture_directory, generate, install_observer
 
@@ -24,8 +25,9 @@ def collect(model, reference, directory):
                                disable_cuda_graph=True, random_seed=0)
         try:
             for label, keys in (("two", ["two"]), ("one", ["one"]), ("text", ["one", "follow_up_1"]),
-                                ("last", ["one", "follow_up_1", "follow_up_2"]), ("plain", [])):
-                if label in ("one", "two", "plain"):
+                                ("last", ["one", "follow_up_1", "follow_up_2"]), ("plain", []),
+                                ("answer", ["one", "follow_up_1", "answer_prefix"])):
+                if label in ("one", "two", "plain", "answer"):
                     engine.flush_cache()
                 mm_args = {}
                 ids = ref["plain_ids"].tolist()
@@ -36,7 +38,13 @@ def collect(model, reference, directory):
                     images["mm_token_type_ids"] = torch.cat([
                         t.get("mm_token_type_ids", torch.zeros_like(t["input_ids"])) for t in turns], dim=1)
                     mm_args["image_data"] = [dict(format="processor_output", **images)]
-                generate(engine, capture, directory / f"{label}.pt", ids, [13], **mm_args)
+                # Dangerous! Teacher forcing keeps all engines on the same answer
+                # after the first disagreement. The last forced ID only triggers capture.
+                forced = [*ref["answer_teacher"], 13] if label == "answer" else [13]
+                generate(engine, capture, directory / f"{label}.pt", ids, forced, **mm_args)
+                if label == "answer":
+                    modes = json.loads((directory / "answer.json").read_text())["modes"]
+                    assert modes == ["prefill"] + ["decode"] * len(ref["answer_teacher"])
         finally:
             engine.shutdown()
 
