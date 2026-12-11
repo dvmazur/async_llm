@@ -16,6 +16,8 @@ class _ReplayOptions(TypedDict, total=False):
     gdn_read_mode: Literal["expanded", "factorized"]
     gdn_cache_reused: bool
     gdn_read_backend: Literal["torch", "triton"]
+    gdn_tape_dtype: Literal["float32", "bfloat16"]
+    gdn_precision: Literal["default", "tf32", "bf16", "mixed"]
     attention_checkpointing: bool
     attention_backend: Literal["auto", "torch", "torch_optimized", "fa4"]
     cache_plans: bool
@@ -27,6 +29,8 @@ def _validate_replay_options(
     gdn_read_mode: str,
     gdn_read_backend: str,
     attention_backend: str = "auto",
+    gdn_tape_dtype: str = "float32",
+    gdn_precision: str = "default",
 ) -> None:
     if query_chunk_size <= 0:
         raise ValueError("query_chunk_size must be positive")
@@ -38,6 +42,14 @@ def _validate_replay_options(
         raise ValueError("gdn_read_backend must be torch or triton")
     if attention_backend not in {"auto", "torch", "torch_optimized", "fa4"}:
         raise ValueError("attention_backend must be 'auto', 'torch', 'torch_optimized' or 'fa4'")
+    if gdn_tape_dtype not in {"float32", "bfloat16"}:
+        raise ValueError("gdn_tape_dtype must be float32 or bfloat16")
+    if gdn_tape_dtype == "bfloat16" and gdn_read_backend != "triton":
+        raise ValueError("gdn_tape_dtype bfloat16 requires gdn_read_backend triton")
+    if gdn_precision not in {"default", "tf32", "bf16", "mixed"}:
+        raise ValueError("gdn_precision must be default, tf32, bf16 or mixed")
+    if gdn_precision != "default" and gdn_read_backend != "triton":
+        raise ValueError("gdn_precision other than default requires gdn_read_backend triton")
 
 
 @dataclass(frozen=True)
@@ -117,6 +129,8 @@ class Trace:
     gdn_read_mode = "expanded"
     gdn_cache_reused = True
     gdn_read_backend = "torch"
+    gdn_tape_dtype = "float32"
+    gdn_precision = "default"
     attention_checkpointing = True
     attention_backend = "auto"
     cache_plans = True
@@ -126,6 +140,8 @@ class Trace:
         "gdn_read_mode",
         "gdn_cache_reused",
         "gdn_read_backend",
+        "gdn_tape_dtype",
+        "gdn_precision",
         "attention_checkpointing",
         "attention_backend",
         "cache_plans",
@@ -192,6 +208,8 @@ class Trace:
             self.gdn_read_mode,
             self.gdn_read_backend,
             self.attention_backend,
+            self.gdn_tape_dtype,
+            self.gdn_precision,
         )
         history = (tuple(self.batches), tuple(self.updates))
         if history == self._prepared_history:

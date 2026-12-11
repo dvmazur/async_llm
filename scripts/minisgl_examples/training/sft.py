@@ -279,12 +279,16 @@ def train(args: argparse.Namespace) -> None:
     gdn_read_mode = getattr(args, "gdn_read_mode", Trace.gdn_read_mode)
     gdn_cache_reused = getattr(args, "gdn_cache_reused", Trace.gdn_cache_reused)
     gdn_read_backend = getattr(args, "gdn_read_backend", Trace.gdn_read_backend)
+    gdn_tape_dtype = getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype)
+    gdn_precision = getattr(args, "gdn_precision", Trace.gdn_precision)
     _validate_replay_options(
         query_chunk_size,
         gdn_segment_size,
         gdn_read_mode,
         gdn_read_backend,
         replay_attention_backend,
+        gdn_tape_dtype,
+        gdn_precision,
     )
     data = json.loads(args.data.read_text())
     examples = []
@@ -303,6 +307,8 @@ def train(args: argparse.Namespace) -> None:
             gdn_read_mode=gdn_read_mode,
             gdn_cache_reused=gdn_cache_reused,
             gdn_read_backend=gdn_read_backend,
+            gdn_tape_dtype=gdn_tape_dtype,
+            gdn_precision=gdn_precision,
         )
         examples.append((plan, targets))
     multimodal = any(
@@ -388,6 +394,8 @@ def train(args: argparse.Namespace) -> None:
         "gdn_read_mode": gdn_read_mode,
         "gdn_cache_reused": gdn_cache_reused,
         "gdn_read_backend": gdn_read_backend,
+        "gdn_tape_dtype": gdn_tape_dtype,
+        "gdn_precision": gdn_precision,
         "max_logprob_error": max_error,
         "initial": initial,
         "final": final,
@@ -481,6 +489,19 @@ def main() -> None:
         default=Trace.gdn_read_backend,
         help="Use Torch or fused Triton kernels for GDN reads",
     )
+    training.add_argument(
+        "--gdn-tape-dtype",
+        choices=("float32", "bfloat16"),
+        default=Trace.gdn_tape_dtype,
+        help="Dtype of GDN core tensors saved for backward; bfloat16 needs the Triton backend",
+    )
+    training.add_argument(
+        "--gdn-precision",
+        choices=("default", "tf32", "bf16", "mixed"),
+        default=Trace.gdn_precision,
+        help="GDN core dot precision: default (FP32-accurate), single-pass tf32 or bf16, or mixed; "
+        "all but default need the Triton backend",
+    )
     args = parser.parse_args()
     if torch.cuda.device_count() != 1:
         parser.error("Select exactly one GPU with CUDA_VISIBLE_DEVICES")
@@ -506,6 +527,12 @@ def main() -> None:
     if args.command == "train" and args.gdn_checkpoint_every != 1:
         if not args.gradient_checkpointing:
             parser.error("--gdn-checkpoint-every needs --gradient-checkpointing")
+    if args.command == "train" and args.gdn_tape_dtype != "float32":
+        if args.gdn_read_backend != "triton":
+            parser.error("--gdn-tape-dtype bfloat16 needs --gdn-read-backend triton")
+    if args.command == "train" and args.gdn_precision != "default":
+        if args.gdn_read_backend != "triton":
+            parser.error("--gdn-precision other than default needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     if args.command == "mine":
         asyncio.run(mine(args))

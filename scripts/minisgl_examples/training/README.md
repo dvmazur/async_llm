@@ -202,6 +202,8 @@ The model comes from the data file. There is no separate training model flag.
 | `--gdn-read-mode` | `expanded` | `expanded` reads compact segments token by token; `factorized` shortens read paths but adds factor caches and gathers. Speed and peak memory depend on layout. |
 | `--gdn-cache-reused` / `--no-gdn-cache-reused` | on | Cache heavily reused dense GDN transforms within each forward: less reconstruction, more memory. Separate from metadata plan caching. |
 | `--gdn-read-backend` | `torch` | `torch` or `triton`. Triton fuses CUDA forward reads, reducing launches and intermediate IO; adds first-use JIT cost. Summary construction and backward remain Torch. |
+| `--gdn-tape-dtype` | `float32` | `float32` or `bfloat16`; `bfloat16` needs `--gdn-read-backend triton`. Dtype of the GDN core tensors saved for backward: `bfloat16` about halves the core tape, which matters when GDN layers keep their activations. Forward and loss stay exactly FP32; backward reads BF16-rounded copies, so gradients carry BF16-level error. |
+| `--gdn-precision` | `default` | `default`, `tf32`, `bf16`, or `mixed`; all but `default` need `--gdn-read-backend triton`. Precision of the GDN core matrix products, accumulated in FP32. `default` keeps FP32-level results (multi-pass TF32 or IEEE products). `tf32` and `bf16` run every product in one pass; `mixed` keeps the forward, the backward state rescan and the sensitive backward products in TF32 and runs the rest of backward in BF16. Single-pass modes are faster and carry TF32- or BF16-level error in the output and gradients; with a `bfloat16` tape the state rescan runs in TF32. |
 
 ### `minisgl_examples.training.sft_hf train`
 
