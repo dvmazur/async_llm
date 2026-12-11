@@ -863,7 +863,9 @@ class _Chunk(torch.autograd.Function):
         value, beta, alpha, w, u, inverse, *queries = saved[len(leaf) :]
         key = _slots(F.pad(unit_key, (0, width - dk)), plan.sources)
         prefix, decay = chunk_decay(alpha, plan.segments)
-        state, new = chunk_scan(key, prefix, decay, w, u, plan.bounds, plan.full, ctx.tape, dots)
+        rescan = dots | {"states": dots["rescan"]} if "rescan" in dots else dots
+        scores = dots | {"read": dots["scores"]} if "scores" in dots else dots
+        state, new = chunk_scan(key, prefix, decay, w, u, plan.bounds, plan.full, ctx.tape, rescan)
         if plan.levels:
             r = F.pad(unit_query.float(), (0, width - dk)) * dk**-0.5
             if leaf:
@@ -883,7 +885,7 @@ class _Chunk(torch.autograd.Function):
                 chunk_read_backward(
                     query,
                     chunk_scores(
-                        query, level.positions, level.tiles, key, prefix, decay, state, new, dots
+                        query, level.positions, level.tiles, key, prefix, decay, state, new, scores
                     ),
                     torch.cat((grad_r[level.rows], grad_output[level.rows]), -1),
                     level.positions,

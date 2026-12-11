@@ -165,8 +165,13 @@ LAUNCH_SM90: dict[str, tuple[str, int, int]] = {
 }
 
 
-SPLIT = frozenset({"prepare", "read_query", "columns_backward"})
-DOTS = SPLIT | {"states", "read", "read_state", "states_backward"}
+EXACT = {"prepare": "gram", "read_query": "grad_score", "columns_backward": "grad_tail"}
+SPLIT = frozenset(EXACT)
+DOTS = (
+    SPLIT
+    | set(EXACT.values())
+    | {"states", "read", "read_state", "states_backward", "prepare_backward", "rescan", "scores"}
+)
 DOT_PRECISIONS = frozenset({"ieee", "tf32x3", "tf32", "bf16x6", "bf16x3", "bf16"})
 
 
@@ -179,6 +184,8 @@ def _launch(
 ) -> dict[str, Any]:
     precision, warps, stages = _launch_table(device)[name]
     fast = dots.get(name, precision) if dots else precision
+    if dots and name in SPLIT:
+        precision = dots.get(EXACT[name], precision)
     if torch.cuda.get_device_capability(device) < (8, 0):
         precision, fast, stages = "ieee", "ieee", 1
     if name in SPLIT:
@@ -761,7 +768,8 @@ def chunk_scan(
     chunks, columns = slots // CHUNK, width + dv
     state = key.new_empty(chunks, heads, width, columns, dtype=tape)
     new = key.new_empty(slots, heads, columns, dtype=tape)
-    if any(x.dtype != torch.float32 for x in (key, w, u)):
+    narrow = any(x.dtype != torch.float32 for x in (key, w, u))
+    if narrow and dots and dots.get("states", "").startswith("bf16"):
         dots = None
     with torch.cuda.device(key.device):
         _chunk_states[(len(bounds) - 1, heads, tr.cdiv(columns, COLUMNS))](
@@ -1062,6 +1070,6 @@ def chunk_states_backward(
             width,
             tr.next_power_of_2(max(dv, 16)),
             min(width, 64),
-            **_launch("prepare_backward", key.device),
+            **_launch("prepare_backward", key.device, dots),
         )
     return grad_key, grad_value, grad_alpha, grad_beta

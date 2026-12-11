@@ -42,6 +42,7 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         "gdn_read_mode": args.gdn_read_mode,
         "gdn_cache_reused": args.gdn_cache_reused,
         "gdn_read_backend": args.gdn_read_backend,
+        "gdn_tape_dtype": getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype),
     }
     _validate_replay_options(
         options["query_chunk_size"],
@@ -49,6 +50,7 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         options["gdn_read_mode"],
         options["gdn_read_backend"],
         options["attention_backend"],
+        options["gdn_tape_dtype"],
     )
     return options
 
@@ -351,6 +353,12 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gdn-read-backend", choices=("torch", "triton"), default=Trace.gdn_read_backend
     )
+    parser.add_argument(
+        "--gdn-tape-dtype",
+        choices=("float32", "bfloat16"),
+        default=Trace.gdn_tape_dtype,
+        help="Dtype of GDN core tensors saved for backward; bfloat16 needs the Triton backend",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -395,6 +403,8 @@ def main(argv: list[str] | None = None) -> None:
         args.lora_rank <= 0 or args.lora_alpha <= 0 or not 0 <= args.lora_dropout < 1
     ):
         parser.error("LoRA rank/alpha must be positive and dropout must be in [0, 1)")
+    if args.gdn_tape_dtype != "float32" and args.gdn_read_backend != "triton":
+        parser.error("--gdn-tape-dtype bfloat16 needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     train(args)
 
