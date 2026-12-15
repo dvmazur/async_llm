@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 from minisgl.training import RecordedAsyncLLM, Trace
-from minisgl.training.trace import _validate_replay_options
+from minisgl.training.trace import _gdn_tape_dtypes, _validate_replay_options
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -262,6 +262,12 @@ def _checkpoint_gdn_layers(model: torch.nn.Module, every: int) -> None:
             gdn += 1
 
 
+def _report_gdn_tape(gdn_tape_dtype: str, gdn_precision: str) -> None:
+    if gdn_tape_dtype == "auto":
+        tape = _gdn_tape_dtypes(gdn_tape_dtype, gdn_precision)[0]
+        print(f"GDN tape dtype: auto -> {tape} for {gdn_precision} precision", flush=True)
+
+
 def train(args: argparse.Namespace) -> None:
     query_chunk_size = getattr(args, "query_chunk_size", Trace.query_chunk_size)
     gdn_checkpoint_every = getattr(args, "gdn_checkpoint_every", 1)
@@ -290,6 +296,7 @@ def train(args: argparse.Namespace) -> None:
         gdn_tape_dtype,
         gdn_precision,
     )
+    _report_gdn_tape(gdn_tape_dtype, gdn_precision)
     data = json.loads(args.data.read_text())
     examples = []
     for example in data["examples"]:
@@ -491,16 +498,18 @@ def main() -> None:
     )
     training.add_argument(
         "--gdn-tape-dtype",
-        choices=("float32", "bfloat16"),
+        choices=("auto", "float32", "float16", "bfloat16"),
         default=Trace.gdn_tape_dtype,
-        help="Dtype of GDN core tensors saved for backward; bfloat16 needs the Triton backend",
+        help="Dtype of GDN core tensors saved for backward: auto follows --gdn-precision "
+        "(float32 for default, float16 for tf32 and mixed, bfloat16 for bf16); explicit float16 "
+        "and bfloat16 need the Triton backend",
     )
     training.add_argument(
         "--gdn-precision",
         choices=("default", "tf32", "bf16", "mixed"),
         default=Trace.gdn_precision,
-        help="GDN core dot precision: default (FP32-accurate), single-pass tf32 or bf16, or mixed; "
-        "all but default need the Triton backend",
+        help="GDN core dot precision: default (FP32-accurate), single-pass tf32 or bf16, or mixed "
+        "(default forward, tf32 backward); all but default need the Triton backend",
     )
     args = parser.parse_args()
     if torch.cuda.device_count() != 1:
@@ -527,9 +536,9 @@ def main() -> None:
     if args.command == "train" and args.gdn_checkpoint_every != 1:
         if not args.gradient_checkpointing:
             parser.error("--gdn-checkpoint-every needs --gradient-checkpointing")
-    if args.command == "train" and args.gdn_tape_dtype != "float32":
+    if args.command == "train" and args.gdn_tape_dtype in {"float16", "bfloat16"}:
         if args.gdn_read_backend != "triton":
-            parser.error("--gdn-tape-dtype bfloat16 needs --gdn-read-backend triton")
+            parser.error("--gdn-tape-dtype float16 or bfloat16 needs --gdn-read-backend triton")
     if args.command == "train" and args.gdn_precision != "default":
         if args.gdn_read_backend != "triton":
             parser.error("--gdn-precision other than default needs --gdn-read-backend triton")

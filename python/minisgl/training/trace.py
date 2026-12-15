@@ -16,7 +16,7 @@ class _ReplayOptions(TypedDict, total=False):
     gdn_read_mode: Literal["expanded", "factorized"]
     gdn_cache_reused: bool
     gdn_read_backend: Literal["torch", "triton"]
-    gdn_tape_dtype: Literal["float32", "bfloat16"]
+    gdn_tape_dtype: Literal["auto", "float32", "float16", "bfloat16"]
     gdn_precision: Literal["default", "tf32", "bf16", "mixed"]
     attention_checkpointing: bool
     attention_backend: Literal["auto", "torch", "torch_optimized", "fa4"]
@@ -29,7 +29,7 @@ def _validate_replay_options(
     gdn_read_mode: str,
     gdn_read_backend: str,
     attention_backend: str = "auto",
-    gdn_tape_dtype: str = "float32",
+    gdn_tape_dtype: str = "auto",
     gdn_precision: str = "default",
 ) -> None:
     if query_chunk_size <= 0:
@@ -42,14 +42,24 @@ def _validate_replay_options(
         raise ValueError("gdn_read_backend must be torch or triton")
     if attention_backend not in {"auto", "torch", "torch_optimized", "fa4"}:
         raise ValueError("attention_backend must be 'auto', 'torch', 'torch_optimized' or 'fa4'")
-    if gdn_tape_dtype not in {"float32", "bfloat16"}:
-        raise ValueError("gdn_tape_dtype must be float32 or bfloat16")
-    if gdn_tape_dtype == "bfloat16" and gdn_read_backend != "triton":
-        raise ValueError("gdn_tape_dtype bfloat16 requires gdn_read_backend triton")
+    if gdn_tape_dtype not in {"auto", "float32", "float16", "bfloat16"}:
+        raise ValueError("gdn_tape_dtype must be auto, float32, float16 or bfloat16")
+    if gdn_tape_dtype in {"float16", "bfloat16"} and gdn_read_backend != "triton":
+        raise ValueError("gdn_tape_dtype float16 or bfloat16 requires gdn_read_backend triton")
     if gdn_precision not in {"default", "tf32", "bf16", "mixed"}:
         raise ValueError("gdn_precision must be default, tf32, bf16 or mixed")
     if gdn_precision != "default" and gdn_read_backend != "triton":
         raise ValueError("gdn_precision other than default requires gdn_read_backend triton")
+
+
+_AUTO_GDN_TAPES = {"default": "float32", "tf32": "float16", "mixed": "float16", "bf16": "bfloat16"}
+
+
+def _gdn_tape_dtypes(gdn_tape_dtype: str, gdn_precision: str) -> tuple[str, str]:
+    if gdn_tape_dtype == "auto":
+        tape = _AUTO_GDN_TAPES[gdn_precision]
+        return tape, tape
+    return gdn_tape_dtype, "float32"
 
 
 @dataclass(frozen=True)
@@ -129,7 +139,7 @@ class Trace:
     gdn_read_mode = "expanded"
     gdn_cache_reused = True
     gdn_read_backend = "torch"
-    gdn_tape_dtype = "float32"
+    gdn_tape_dtype = "auto"
     gdn_precision = "default"
     attention_checkpointing = True
     attention_backend = "auto"

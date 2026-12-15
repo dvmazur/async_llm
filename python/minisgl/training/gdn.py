@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -108,6 +109,7 @@ class GDNReplay:
     versions: tuple = ()
     tape_dtype: torch.dtype = torch.float32
     precision: str = "default"
+    inverse_dtype: torch.dtype = torch.float32
 
     @cached_property
     @torch.inference_mode(False)
@@ -311,6 +313,7 @@ class GDNReplay:
         read_backend: str = "torch",
         tape_dtype: torch.dtype = torch.float32,
         precision: str = "default",
+        inverse_dtype: torch.dtype = torch.float32,
     ) -> GDNReplay:
         """Compile shared snapshot summaries and original convolution windows."""
         if read_backend not in {"torch", "triton"}:
@@ -472,6 +475,7 @@ class GDNReplay:
             tuple(map(tuple, versions)),
             tape_dtype,
             precision,
+            inverse_dtype,
         )
 
 
@@ -779,6 +783,11 @@ def _normalize_backward(
     return scale * (grad - unit * (unit * grad).sum(-1, keepdim=True))
 
 
+def _overflows(*tensors: torch.Tensor) -> bool:
+    peaks = [torch.linalg.vector_norm(x, float("inf")) for x in tensors if x.numel()]
+    return bool(torch.stack(peaks).amax() > torch.finfo(torch.float16).max)
+
+
 class _Chunk(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -791,6 +800,7 @@ class _Chunk(torch.autograd.Function):
         plan: ChunkPlan,
         save: bool,
         tape: torch.dtype,
+        inverse_tape: torch.dtype,
         dots: dict[str, str],
     ) -> torch.Tensor:
         from .gdn_kernel import chunk_read, chunk_states
@@ -824,7 +834,11 @@ class _Chunk(torch.autograd.Function):
             del out
         del r, state, new
         if save:
-            value, w, u = value.to(tape), w.to(tape), u.to(tape)
+            narrowed = [inverse] if inverse_tape == torch.float16 else []
+            if tape == torch.float16 and _overflows(value, w, u, *queries[1:], *narrowed):
+                warnings.warn("GDN tape exceeds the float16 range; saving this call in float32")
+                tape = inverse_tape = torch.float32
+            value, w, u, inverse = value.to(tape), w.to(tape), u.to(tape), inverse.to(inverse_tape)
             units = tuple(x.to(tape) for x in units)
             queries = [x.to(tape) for x in queries[1:]]
             ctx.save_for_backward(
@@ -837,7 +851,16 @@ class _Chunk(torch.autograd.Function):
     def backward(
         ctx: Any, grad_output: torch.Tensor
     ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        None,
+        None,
+        None,
+        None,
+        None,
     ]:
         if torch.is_grad_enabled():
             raise RuntimeError("GDN replay supports first-order gradients only")
@@ -848,7 +871,16 @@ class _Chunk(torch.autograd.Function):
     def _backward(
         ctx: Any, grad_output: torch.Tensor
     ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        None,
+        None,
+        None,
+        None,
+        None,
     ]:
         from .gdn_kernel import (
             backward_dots,
@@ -866,7 +898,8 @@ class _Chunk(torch.autograd.Function):
         value, beta, alpha, w, u, inverse, *queries = saved[len(leaf) :]
         key = _slots(F.pad(unit_key, (0, width - dk)), plan.sources)
         prefix, decay = chunk_decay(alpha, plan.segments)
-        state, new = chunk_scan(key, prefix, decay, w, u, plan.bounds, plan.full, ctx.tape, dots)
+        buffer = torch.float32 if ctx.tape == torch.float16 else ctx.tape
+        state, new = chunk_scan(key, prefix, decay, w, u, plan.bounds, plan.full, buffer, dots)
         if plan.levels:
             r = F.pad(unit_query.float(), (0, width - dk)) * dk**-0.5
             if leaf:
@@ -947,6 +980,7 @@ class _Chunk(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -968,10 +1002,12 @@ def delta(
         raise ValueError("Read backend must be torch or triton")
     if replay.read_backend == "triton" and not query.is_cuda:
         raise ValueError("Triton GDN reads require CUDA FP32 inputs")
-    if replay.tape_dtype not in {torch.float32, torch.bfloat16}:
-        raise ValueError("GDN tape dtype must be float32 or bfloat16")
+    if replay.tape_dtype not in {torch.float32, torch.float16, torch.bfloat16}:
+        raise ValueError("GDN tape dtype must be float32, float16 or bfloat16")
+    if replay.inverse_dtype not in {torch.float32, replay.tape_dtype}:
+        raise ValueError("GDN inverse dtype must be float32 or the tape dtype")
     if replay.tape_dtype != torch.float32 and replay.read_backend != "triton":
-        raise ValueError("A bfloat16 GDN tape requires the triton read backend")
+        raise ValueError("A float16 or bfloat16 GDN tape requires the triton read backend")
     if replay.precision != "default":
         if replay.read_backend != "triton":
             raise ValueError("GDN precision other than default requires the triton read backend")
@@ -986,8 +1022,9 @@ def delta(
         if replay.read_backend == "triton":
             from .gdn_kernel import PRECISIONS
 
-            plan, tape, dots = replay.chunk_plan, replay.tape_dtype, PRECISIONS[replay.precision]
-            return _Chunk.apply(query, key, value, alpha, beta, plan, save, tape, dots)
+            plan, dots = replay.chunk_plan, PRECISIONS[replay.precision]
+            tapes = replay.tape_dtype, replay.inverse_dtype
+            return _Chunk.apply(query, key, value, alpha, beta, plan, save, *tapes, dots)
         query = query * torch.rsqrt(query.square().sum(-1, keepdim=True) + 1e-6)
         key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
         return _Delta.apply(query, key, value, alpha, beta, replay, save)

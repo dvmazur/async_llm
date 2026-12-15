@@ -173,9 +173,18 @@ PRECISIONS: dict[str, dict[str, str]] = {
     "default": {},
     "tf32": dict.fromkeys(ROLES, "tf32"),
     "bf16": dict.fromkeys(ROLES, "bf16"),
-    "mixed": dict.fromkeys(ROLES, "tf32")
-    | dict.fromkeys(
-        ("scores", "read_state", "read_query", "columns_backward", "states_backward"), "bf16"
+    "mixed": dict.fromkeys(
+        (
+            "rescan",
+            "scores",
+            "read_query",
+            "grad_score",
+            "states_backward",
+            "columns_backward",
+            "grad_tail",
+            "prepare_backward",
+        ),
+        "tf32",
     ),
 }
 
@@ -203,9 +212,17 @@ def _launch(
 
 
 @tr.jit
+def _tf32(x):
+    bits = x.to(tl.float32).to(tl.uint32, bitcast=True)
+    return ((bits + 0x1000) & 0xFFFFE000).to(tl.float32, bitcast=True)
+
+
+@tr.jit
 def _mm(a, b, PRECISION: tl.constexpr):
     if PRECISION == "bf16":
         product = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
+    elif PRECISION == "tf32":
+        product = tl.dot(_tf32(a), _tf32(b), input_precision="tf32")
     else:
         product = tl.dot(a, b, input_precision=PRECISION)
     return product
@@ -736,9 +753,9 @@ def _check(*tensors: torch.Tensor) -> None:
 
 
 def _check_tape(*tensors: torch.Tensor) -> None:
-    tape = {torch.float32, torch.bfloat16}
+    tape = {torch.float32, torch.float16, torch.bfloat16}
     if any(not x.is_cuda or x.dtype not in tape or not x.is_contiguous() for x in tensors):
-        raise ValueError("Chunked GDN tapes require contiguous CUDA FP32 or BF16 tensors")
+        raise ValueError("Chunked GDN tapes require contiguous CUDA FP32, FP16 or BF16 tensors")
 
 
 def _check_index(*tensors: torch.Tensor) -> None:
