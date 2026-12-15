@@ -30,3 +30,6 @@ On MathVista 45 (seed 75), both models matched the reference evaluator token for
 token. After 20 updates the 2B student fit all 776 teacher targets (loss 0.000075).
 Its reloaded checkpoint independently reproduced both streams and answered −3.
 Teacher replay exceeded the 0.1-nat log-probability tolerance on 5 of 776 rows.
+
+For standalone LoRA-SFT on saved teacher traces, see
+[steering_sft](../../../../../steering_sft/README.md).
