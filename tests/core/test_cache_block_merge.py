@@ -15,6 +15,7 @@ from PIL import Image
 from minisgl.llm import AsyncLLM
 from minisgl.shared_cache import AsyncContext, CacheBlock
 
+from tests.core.e2e_model import engine_kwargs
 
 MODEL_PATH = os.environ.get("MINISGL_E2E_MODEL", "Qwen/Qwen3.5-0.8B")
 
@@ -26,29 +27,29 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def runtime(tmp_path_factory):
-    matmul = torch.backends.cuda.matmul
-    previous = matmul.allow_bf16_reduced_precision_reduction
-    matmul.allow_bf16_reduced_precision_reduction = False
-    try:
-        assert not matmul.allow_bf16_reduced_precision_reduction
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            torch.backends.cuda.matmul,
+            "allow_bf16_reduced_precision_reduction",
+            False,
+        )
+        assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         llm = AsyncLLM(
             MODEL_PATH,
             dtype=torch.bfloat16,
             max_running_req=2,
-            num_page_override=8192,
-            attention_backend="fi",
             distributed_addr=(
                 tmp_path_factory.mktemp("cache_merge") / "distributed_init"
             ).as_uri(),
+            **engine_kwargs(MODEL_PATH, num_page_override=8192, attention_backend="fi"),
         )
         yield loop, llm
         loop.run_until_complete(llm.close())
         loop.close()
         asyncio.set_event_loop(None)
-    finally:
-        matmul.allow_bf16_reduced_precision_reduction = previous
 
 
 def assert_same_distribution(left: torch.Tensor, right: torch.Tensor) -> None:

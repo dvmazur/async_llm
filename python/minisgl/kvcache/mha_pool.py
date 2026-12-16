@@ -49,7 +49,7 @@ class MHAKVCache(BaseKVCachePool):
         self._device = self._kv_buffer.device
         self._storage_shape = (num_pages * page_size, local_kv_heads, head_dim)
 
-    def copy_slots(self, source, destination):
+    def copy_slots(self, source: torch.Tensor, destination: torch.Tensor) -> None:
         for layers in (self._k_buffer, self._v_buffer):
             for layer in layers.unbind(0):
                 slots = layer.view(self._storage_shape)

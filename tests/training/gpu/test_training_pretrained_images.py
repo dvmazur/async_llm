@@ -17,12 +17,13 @@ from tests.training.fixtures import torch_reference_kernels as torch_reference_k
 
 
 @pytest.fixture
-def pretrained_source(torch_reference_kernels):
+def pretrained_source(torch_reference_kernels, monkeypatch):
     source = os.environ.get("MINISGL_TRAINING_LOGITS_MODEL")
     if not source:
         pytest.skip("Set MINISGL_TRAINING_LOGITS_MODEL to a local pretrained Qwen3.5 model")
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     torch.cuda.reset_peak_memory_stats()
     yield source
     gc.collect()
@@ -35,7 +36,6 @@ def load_model(source):
         dtype=torch.float32,
         device_map="cuda",
         attn_implementation="eager",
-        use_kernels=False,
         local_files_only=True,
     )
     assert model.config.model_type == "qwen3_5"

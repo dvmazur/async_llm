@@ -21,13 +21,8 @@ from tests.training.workloads import mutation_trace
 
 
 @pytest.fixture(autouse=True)
-def exact_float32_matmuls():
-    previous = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        yield
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = previous
+def exact_float32_matmuls(monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
 
 
 def history_paths(trace, order):

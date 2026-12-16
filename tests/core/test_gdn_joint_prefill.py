@@ -52,6 +52,7 @@ def test_joint_state_pack_and_store_are_exact(dk, dv, state_dtype):
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize('dk,dv', [(64, 32), (128, 128)])
 @pytest.mark.parametrize('state_dtype', [torch.float32, torch.bfloat16])
+# Include a 64-row buffer for better coverage of short prefill batches during CUDA graph replay.
 @pytest.mark.parametrize('rows', [64, 256])
 @torch.inference_mode()
 def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk, dv, state_dtype, rows, monkeypatch):
@@ -102,7 +103,7 @@ def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = body()
-    # Dangerous! Both capacities must capture the same single FLA path with the original options.
+    # Both capacities must capture the same single FLA path with the original options.
     assert calls == [(dtype, dv+dk+dv, state_dtype,
                       {'output_final_state': True, 'skip_empty_states': True})]*2
     buf.publish(False)

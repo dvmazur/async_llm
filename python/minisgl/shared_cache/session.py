@@ -345,7 +345,7 @@ class SharedCacheSession:
     def free_block(self, block: CacheBlock) -> None:
         """Return a block's pages to the engine's page allocator and reset it."""
         self._validate_block(block)
-        self.kv_cache.release_block(block.block_id)
+        self.kv_cache.on_block_released(block.block_id)
         page_starts = block.clear()
         if page_starts:
             self.page_allocator.free_pages(
@@ -390,7 +390,7 @@ class SharedCacheSession:
                 position_shift=left_span,
             )
 
-        self.kv_cache.merge_blocks(merged, left, right)
+        self.kv_cache.on_blocks_merged(merged, left, right)
         self._finish_block_merge(
             destination=merged,
             left=left,
@@ -433,7 +433,7 @@ class SharedCacheSession:
                     position_shift=left_span,
                 )
 
-        self.kv_cache.merge_blocks(left, left, right)
+        self.kv_cache.on_blocks_merged(left, left, right)
         self._finish_block_merge(
             destination=left,
             left=left,

@@ -7,7 +7,7 @@ from minisgl.distributed import get_tp_info
 from minisgl.utils import div_even
 
 if TYPE_CHECKING:
-    from minisgl.models import ModelConfig
+    from minisgl.models.config import MSglQwen3_5Config
 
 
 class GDNStatePool:
@@ -27,7 +27,7 @@ class GDNStatePool:
 
     def __init__(
         self,
-        model_config: ModelConfig,
+        model_config: MSglQwen3_5Config,
         max_running_req: int,
         device: torch.device,
         dtype: torch.dtype,

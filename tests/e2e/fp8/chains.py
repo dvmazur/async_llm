@@ -194,10 +194,12 @@ def mini_chains(args, cases):
     assert args.quantization in (None, "fp8") and all("image_tensors" not in c for c in cases)
     source = args.mini_repo or ROOT
     assert Path(sys.modules[Engine.__module__].__file__).resolve().is_relative_to(source)
+    from tests.core.e2e_model import engine_kwargs
+    options = engine_kwargs(args.model, quantization=args.quantization, num_page_override=4096,
+                            attention_backend="fi", cuda_graph_bs=[], cuda_graph_max_bs=0)
     engine = Engine(EngineConfig(model_path=args.model, tp_info=DistributedInfo(0, 1),
-        dtype=torch.bfloat16, quantization=args.quantization, max_running_req=4,
-        num_page_override=4096, max_seq_len_override=1024, attention_backend="fi",
-        use_pynccl=False, cuda_graph_bs=[], cuda_graph_max_bs=0, distributed_addr=f"tcp://127.0.0.1:{args.port}",
+        dtype=torch.bfloat16, max_running_req=4, max_seq_len_override=1024, **options,
+        use_pynccl=False, distributed_addr=f"tcp://127.0.0.1:{args.port}",
         generation_config=GenerationConfig(do_sample=False, temperature=None, top_k=None, top_p=None)))
     import minisgl.models.qwen3_5_delta as gdn
     original_fla = gdn._fla_chunk, gdn._fla_recurrent

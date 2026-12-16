@@ -190,26 +190,6 @@ class TestJobRows:
 # =============================================================================
 
 
-def _build_engine(model_path: str, **overrides):
-    """Lazy import — importing Engine eagerly pulls in CUDA-only deps."""
-    from minisgl.distributed import DistributedInfo
-    from minisgl.engine import Engine, EngineConfig
-
-    kwargs = dict(
-        model_path=model_path,
-        tp_info=DistributedInfo(rank=0, size=1),
-        dtype=torch.bfloat16,
-        max_running_req=8,
-        cuda_graph_bs=[2, 4],
-        cuda_graph_max_bs=4,
-        page_size=int(os.environ.get("MINISGL_TEST_PAGE_SIZE", "1")),
-        memory_ratio=0.7,
-        max_seq_len_override=2048,
-    )
-    kwargs.update(overrides)
-    return Engine(EngineConfig(**kwargs))
-
-
 @pytest.fixture(scope="module")
 def session():
     """One engine for the whole module: ``Engine.__init__`` asserts CUDA is not yet
@@ -217,8 +197,9 @@ def session():
     if not E2E_MODEL_PATH or not torch.cuda.is_available():
         pytest.skip("e2e tests disabled")
     from minisgl.shared_cache import SharedCacheSession
+    from tests.core.e2e_model import build_engine
 
-    engine = _build_engine(E2E_MODEL_PATH, num_page_override=4096, max_seq_len_override=4096)
+    engine = build_engine(E2E_MODEL_PATH, num_page_override=4096, max_seq_len_override=4096)
     yield SharedCacheSession(engine)
     engine.shutdown()
 
@@ -425,11 +406,10 @@ def vl_session(session):
 def image_inputs():
     """The same deterministic image prompt the existing vision tests use.  Processor
     only — loading the HF reference model would initialize CUDA before the engine."""
-    from transformers import AutoProcessor
-
+    from minisgl.utils.hf import load_processor
     from tests.core.test_qwen3_5_vision_encoder import _make_hf_inputs
 
-    inputs = _make_hf_inputs(AutoProcessor.from_pretrained(VL_MODEL_ID), 1)
+    inputs = _make_hf_inputs(load_processor(E2E_MODEL_PATH), 1)
     return dict(
         input_ids=inputs["input_ids"][0].to(torch.int32),
         pixel_values=inputs["pixel_values"],

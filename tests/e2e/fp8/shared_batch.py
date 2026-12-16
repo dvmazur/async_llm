@@ -1,8 +1,8 @@
 """Learned shared-cache batched-prefill parity through the real Session API.
 
 Teacher forcing only; no model, projection, kernel or rounding overrides.
-The shared-batched profile keeps prefill eager; shared-full-graph captures both
-model phases. Vision stays outside the decoder graph in either profile.
+The shared-batched profile uses eager prefill and either graph decode or, for
+Qwen4, eager decode. The shared-full-graph profile captures both model phases.
 """
 from pathlib import Path
 import sys
@@ -14,7 +14,7 @@ from .common import ROOT, save_json
 FULL_PREFILL_ROWS = [128, 256, 512, 1024]
 
 
-def check_coverage(coverage):
+def check_coverage(coverage, *, eager=False):
     forwards = coverage['forwards']
     prefill = [f for f in forwards if f['phase'] == 'prefill']
     decode = [f for f in forwards if f['phase'] == 'decode']
@@ -26,6 +26,12 @@ def check_coverage(coverage):
         assert coverage['prefill_capture_profiles'] == FULL_PREFILL_ROWS
     else:
         assert coverage['prefill_layer_calls'] == len(prefill) * coverage['linear_layers'] > 0
+    if eager:
+        assert not coverage.get('full_prefill_graph', False)
+        assert coverage['prefill_replays'] == coverage['decode_replays'] == 0
+        assert not coverage['capture_profiles'] and not coverage['prefill_capture_profiles']
+        assert coverage['model_forward_calls'] == len(prefill) + len(decode)
+        return
     assert coverage['decode_replays'] == len(decode), 'decode fell back to eager'
     assert coverage['capture_profiles'] == [1, 2, 4], 'unbounded/unexpected capture profiles'
 
@@ -43,10 +49,14 @@ def mini_shared_batch(args, cases):
     assert args.quantization == 'fp8'
     full_graph = args.mini_scheduling.startswith('shared-full-graph')
     assert Path(sys.modules[Engine.__module__].__file__).resolve().is_relative_to(source)
+    from tests.core.e2e_model import engine_kwargs
+    options = engine_kwargs(args.model, quantization=args.quantization, num_page_override=8192,
+                            attention_backend="fi", cuda_graph_bs=[1, 2, 4], cuda_graph_max_bs=4)
+    eager = options["cuda_graph_max_bs"] == 0
+    assert not (full_graph and eager), "full graph requested for an eager-only model"
     engine = Engine(EngineConfig(model_path=args.model, tp_info=DistributedInfo(0, 1),
-        dtype=torch.bfloat16, quantization=args.quantization, max_running_req=8,
-        num_page_override=8192, max_seq_len_override=2048, attention_backend='fi',
-        use_pynccl=False, cuda_graph_bs=[1, 2, 4], cuda_graph_max_bs=4,
+        dtype=torch.bfloat16, max_running_req=8, max_seq_len_override=2048,
+        use_pynccl=False, **options,
         shared_cuda_graph_prefill_rows=FULL_PREFILL_ROWS if full_graph else None,
         shared_cuda_graph_max_depth=8, distributed_addr=f'tcp://127.0.0.1:{args.port}',
         generation_config=GenerationConfig(do_sample=False, temperature=None, top_k=None, top_p=None)))
@@ -54,6 +64,8 @@ def mini_shared_batch(args, cases):
     if args.disable_fla:
         delta._fla_chunk = delta._fla_recurrent = None
     session = SharedCacheSession(engine)
+    runner = session.graph_runner
+    assert (runner is None) == eager, "shared graph runner does not match requested execution"
     from minisgl.shared_cache.gdn_prefill import GDNPrefillBuffers
     core_entry = 'core_and_capture' if hasattr(GDNPrefillBuffers, 'core_and_capture') else 'core'
     original_core, original_forward = getattr(GDNPrefillBuffers, core_entry), session._forward
@@ -119,12 +131,12 @@ def mini_shared_batch(args, cases):
             print('DONE batch', [c['name'] for c in group], flush=True)
         coverage = dict(forwards=forwards, prefill_layer_calls=len(layer_calls),
                         linear_layers=session._model_config.num_linear_layers,
-                        decode_replays=session.graph_runner.replay_count,
-                        capture_profiles=session.graph_runner.graph_bs_list,
+                        decode_replays=0 if eager else runner.replay_count,
+                        capture_profiles=[] if eager else runner.graph_bs_list,
                         full_prefill_graph=full_graph, model_forward_calls=len(model_calls),
-                        prefill_replays=session.graph_runner.prefill_replay_count,
-                        prefill_capture_profiles=session.graph_runner.prefill_graph_rows)
-        check_coverage(coverage)
+                        prefill_replays=0 if eager else runner.prefill_replay_count,
+                        prefill_capture_profiles=[] if eager else runner.prefill_graph_rows)
+        check_coverage(coverage, eager=eager)
         save_json(args.output/'batch_coverage.json', coverage)
     finally:
         setattr(GDNPrefillBuffers, core_entry, original_core)

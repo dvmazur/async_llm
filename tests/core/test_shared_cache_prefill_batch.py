@@ -22,6 +22,8 @@ import pytest
 import torch
 from minisgl.shared_cache import AsyncContext, PrefillJob, SharedCacheSession, WorkerGroup
 
+from tests.core.e2e_model import build_engine
+
 E2E_MODEL_PATH = os.environ.get("MINISGL_E2E_MODEL", "")
 
 requires_e2e = pytest.mark.skipif(
@@ -30,33 +32,12 @@ requires_e2e = pytest.mark.skipif(
 )
 
 
-def _build_engine(model_path: str):
-    """Lazy import — importing Engine eagerly pulls in CUDA-only deps."""
-    from minisgl.distributed import DistributedInfo
-    from minisgl.engine import Engine, EngineConfig
-
-    config = EngineConfig(
-        model_path=model_path,
-        tp_info=DistributedInfo(rank=0, size=1),
-        dtype=torch.bfloat16,
-        max_running_req=8,
-        # Dangerous! Shared-cache prefill uses FlashInfer FA2. Use the same kernel for
-        # the single-request control so this comparison isolates batching.
-        attention_backend="fi",
-        cuda_graph_bs=[2, 4],
-        cuda_graph_max_bs=4,
-        page_size=int(os.environ.get("MINISGL_TEST_PAGE_SIZE", "1")),
-        memory_ratio=0.7,
-        max_seq_len_override=2048,
-    )
-    return Engine(config)
-
-
 @pytest.fixture(scope="module")
 def engine_and_session():
     if not E2E_MODEL_PATH or not torch.cuda.is_available():
         pytest.skip("e2e tests disabled")
-    engine = _build_engine(E2E_MODEL_PATH)
+    # Use FlashInfer for the single-request control to isolate batching.
+    engine = build_engine(E2E_MODEL_PATH, attention_backend="fi")
     yield engine, SharedCacheSession(engine)
     engine.shutdown()
 

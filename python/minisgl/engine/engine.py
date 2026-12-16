@@ -8,9 +8,10 @@ from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from minisgl.distributed.partition import validate_model_partition
-from minisgl.kvcache import GDNStatePool, PageAllocator, kvcache_layout
+from minisgl.kvcache import GDNStatePool, PageAllocator
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
+from minisgl.models.config import MSglQwen3_5Config
 from minisgl.moe import create_moe_backend
 from minisgl.utils import init_logger, torch_dtype
 
@@ -52,11 +53,12 @@ class Engine:
         # ======================= Model initialization ========================
         set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
-            self.model = create_model(config.model_config, config.hf_config)
+            self.model = create_model(config.model_config)
         self.model.load_state_dict(self._load_weight_state_dict(config))
 
         # Reserve rank-local recurrent pools before sizing the shared KV pool.
         if config.model_config.is_hybrid:
+            assert isinstance(config.model_config, MSglQwen3_5Config)
             self.ctx.gdn_state = GDNStatePool(
                 model_config=config.model_config,
                 max_running_req=config.max_running_req + 1,
@@ -65,8 +67,9 @@ class Engine:
             )
 
         # ======================= KV cache initialization ========================
-        layout = kvcache_layout(config.model_config, config.page_size, self.dtype, config.tp_info.size,
-                                hf_config=config.hf_config)
+        layout = self.model.kv_cache_layout(
+            config.model_config, config.page_size, self.dtype, config.tp_info.size
+        )
         self.num_pages = self._determine_num_pages(local_init_free_memory, config, layout.bytes_per_page)
         num_tokens = self.num_pages * config.page_size
         self.ctx.kv_cache = self.kv_cache = layout.allocate(self.num_pages + 1, self.device)  # dummy page
@@ -162,9 +165,8 @@ class Engine:
                 for k, v in self.model.state_dict().items()
             }
         else:
-            # Keep Flash-Next's n-gram hash multipliers and table offsets as integers.
-            # Casting them to BF16 can round them and select the wrong embedding row.
             return {
+                # PLE hash multipliers and offsets must stay integer-valued.
                 k: (v if v.dtype == torch.float8_e4m3fn or not v.is_floating_point() else
                     v.float() if config.quantization == "fp8" and k.endswith("_scale_inv")
                     else v.to(self.dtype))

@@ -13,7 +13,7 @@ from minisgl.utils import div_even, nvtx_annotate
 if TYPE_CHECKING:
     from minisgl.core import Req
 
-    from .config import ModelConfig
+    from .config import MSglQwen3_5Config
 
 # Optional fast Gated DeltaNet kernels (flash-linear-attention, Triton).  When
 # present they replace the pure-torch chunk/recurrent scans below — a large speedup
@@ -268,7 +268,7 @@ class Qwen3_5GatedDeltaNet(BaseOP):
     so no head-interleaving reordering is needed.
     """
 
-    def __init__(self, config: ModelConfig, linear_idx: int):
+    def __init__(self, config: MSglQwen3_5Config, linear_idx: int):
         tp_size = get_tp_info().size
         self.num_k_heads = div_even(config.linear_num_key_heads, tp_size)
         self.num_v_heads = div_even(config.linear_num_value_heads, tp_size)

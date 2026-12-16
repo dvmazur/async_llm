@@ -137,8 +137,7 @@ class _LiveModel(torch.nn.Module):
             for module in list(self.model.modules()):
                 rotary = getattr(module, "rotary_emb", None)
                 if rotary is not None:
-                    with torch.device(first.device):
-                        module.rotary_emb = type(rotary)(rotary.config)
+                    module.rotary_emb = type(rotary)(rotary.config, device=first.device)
                 rotary = getattr(module, "rotary_pos_emb", None)
                 if rotary is not None:
                     with torch.device(first.device):

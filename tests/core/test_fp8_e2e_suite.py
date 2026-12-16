@@ -224,6 +224,21 @@ def test_batched_coverage_rejects_silent_fallback(broken):
         check_coverage(coverage)
 
 
+def test_eager_batch_requires_real_forwards_and_no_graphs():
+    from tests.e2e.fp8.shared_batch import check_coverage
+
+    coverage = dict(forwards=[dict(phase="prefill", workers=4), dict(phase="decode", workers=4)],
+                    linear_layers=10, prefill_layer_calls=10, model_forward_calls=2,
+                    prefill_replays=0, decode_replays=0, capture_profiles=[], prefill_capture_profiles=[])
+    check_coverage(coverage, eager=True)
+    with pytest.raises(AssertionError, match="decode fell back"):
+        check_coverage(coverage)
+    for wrong in (dict(model_forward_calls=1), dict(decode_replays=1),
+                  dict(prefill_replays=1), dict(capture_profiles=[1, 2, 4])):
+        with pytest.raises(AssertionError):
+            check_coverage({**coverage, **wrong}, eager=True)
+
+
 @pytest.mark.parametrize('broken', [None, 'prefill_eager', 'model_eager', 'layer_eager', 'extra_graph'])
 def test_full_graph_coverage_requires_both_replays_without_host_model_calls(broken):
     from tests.e2e.fp8.shared_batch import FULL_PREFILL_ROWS, check_coverage

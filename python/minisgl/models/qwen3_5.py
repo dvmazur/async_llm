@@ -14,13 +14,13 @@ from .qwen3_5_mrope import get_rope_index
 from .utils import GatedMLP
 
 if TYPE_CHECKING:
-    from .config import ModelConfig
+    from .config import MSglQwen3_5Config
 
 
 class Qwen3_5DecoderLayer(BaseOP):
     mlp_cls = GatedMLP
 
-    def __init__(self, config: ModelConfig, layer_id: int, kv_idx: int, linear_idx: int):
+    def __init__(self, config: MSglQwen3_5Config, layer_id: int, kv_idx: int, linear_idx: int):
         assert config.layer_types is not None
         if config.layer_types[layer_id] == "linear_attention":
             self.linear_attn = Qwen3_5GatedDeltaNet(config, linear_idx)
@@ -49,6 +49,7 @@ class Qwen3_5DecoderLayer(BaseOP):
         return x, residual
 
 
+# Share image embedding placement and mRoPE positions across Qwen3.5, Qwen4 and Flash-Next.
 def multimodal_embeddings(model, input_ids, pixel_values, image_grid_thw, mm_token_type_ids):
     x = model.embed_tokens.forward(input_ids)
     assert (pixel_values is None) == (image_grid_thw is None)
@@ -91,7 +92,7 @@ def multimodal_embeddings(model, input_ids, pixel_values, image_grid_thw, mm_tok
 class Qwen3_5Model(BaseOP):
     decoder_layer_cls = Qwen3_5DecoderLayer
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: MSglQwen3_5Config):
         assert config.layer_types is not None
         self.config = config
         self.embed_tokens = VocabParallelEmbedding(
@@ -134,8 +135,8 @@ class Qwen3_5Model(BaseOP):
 class Qwen3_5ForCausalLM(BaseLLMModel):
     model_cls = Qwen3_5Model
 
-    def __init__(self, config: ModelConfig, *, model=None):
-        self.model = self.model_cls(config) if model is None else model
+    def __init__(self, config: MSglQwen3_5Config):
+        self.model = self.model_cls(config)
         self.lm_head = ParallelLMHead(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,

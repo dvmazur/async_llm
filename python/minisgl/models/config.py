@@ -17,7 +17,7 @@ class RotaryConfig:
 
 @dataclass(frozen=True)
 class VisionConfig:
-    """Vision tower geometry and positional encoding from the multimodal checkpoint."""
+    """Qwen3.5 vision-tower config (ViT). Present only for the multimodal path."""
 
     depth: int
     hidden_size: int
@@ -52,16 +52,9 @@ class ModelConfig:
     norm_topk_prob: bool
     model_type: str
     architectures: list[str]
-    # Qwen3.5-style hybrid (Gated DeltaNet) extensions; defaults keep other models unchanged.
+    # Attention and multimodal extensions.
     partial_rotary_factor: float = 1.0
     attn_output_gate: bool = False
-    layer_types: tuple[str, ...] | None = None
-    linear_num_key_heads: int = 0
-    linear_num_value_heads: int = 0
-    linear_key_head_dim: int = 0
-    linear_value_head_dim: int = 0
-    linear_conv_kernel_dim: int = 0
-    # Multimodal (Qwen3.5 vision) extensions; None/absent for text-only models.
     mrope_section: tuple[int, ...] | None = None
     vision_config: VisionConfig | None = None
     image_token_id: int = -1
@@ -81,40 +74,27 @@ class ModelConfig:
 
     @property
     def is_hybrid(self) -> bool:
-        """True only for models with real linear-attention layers (e.g. Qwen3.5).
-
-        Note: recent transformers adds an all-``full_attention`` ``layer_types`` to plain
-        Qwen2/Qwen3 configs, so presence of ``layer_types`` alone is not sufficient.
-        """
-        return self.layer_types is not None and "linear_attention" in self.layer_types
+        return False
 
     @property
     def num_kv_layers(self) -> int:
-        """Number of layers that own a real KV cache (full-attention layers)."""
-        if self.layer_types is None:
-            return self.num_layers
-        return sum(t in ("full_attention", "indexed_attention") for t in self.layer_types)
+        return self.num_layers
 
     @property
     def num_linear_layers(self) -> int:
-        if self.layer_types is None:
-            return 0
-        return sum(t == "linear_attention" for t in self.layer_types)
-
-    @property
-    def linear_key_dim(self) -> int:
-        return self.linear_num_key_heads * self.linear_key_head_dim
-
-    @property
-    def linear_value_dim(self) -> int:
-        return self.linear_num_value_heads * self.linear_value_head_dim
-
-    @property
-    def linear_conv_dim(self) -> int:
-        return 2 * self.linear_key_dim + self.linear_value_dim
+        return 0
 
     @classmethod
     def from_hf(cls, config: PreTrainedConfig) -> ModelConfig:
+        """Infer the config class unless the caller explicitly chose a subclass."""
+        if cls is ModelConfig:
+            from .register import resolve_config_class
+
+            cls = resolve_config_class(config)
+        return cls._from_hf(config)
+
+    @classmethod
+    def _from_hf(cls, config: PreTrainedConfig) -> ModelConfig:
         top = config  # original (multimodal) config, before swapping to text_config
         if hasattr(config, "text_config") and config.text_config is not None:
             config = config.text_config
@@ -164,10 +144,6 @@ class ModelConfig:
             rope_scaling = getattr(config, "rope_scaling", None)
             rope_theta = getattr(config, "rope_theta", None) or rope_scaling["rope_theta"]
 
-        # Hybrid linear-attention (Gated DeltaNet) layout, present only on Qwen3.5.
-        layer_types = getattr(config, "layer_types", None)
-        layer_types = tuple(layer_types) if layer_types is not None else None
-
         # Vision tower + multimodal token ids (from the top-level multimodal config).
         vc = getattr(top, "vision_config", None)
         vision_config = None
@@ -186,7 +162,7 @@ class ModelConfig:
                 hidden_act=getattr(vc, "hidden_act", "gelu_pytorch_tanh"),
             )
 
-        return cls(
+        return ModelConfig(
             num_layers=config.num_hidden_layers,
             num_qo_heads=config.num_attention_heads,
             num_kv_heads=num_kv_heads,
@@ -214,12 +190,6 @@ class ModelConfig:
             architectures=architectures,
             partial_rotary_factor=partial_rotary_factor,
             attn_output_gate=getattr(config, "attn_output_gate", False),
-            layer_types=layer_types,
-            linear_num_key_heads=getattr(config, "linear_num_key_heads", 0),
-            linear_num_value_heads=getattr(config, "linear_num_value_heads", 0),
-            linear_key_head_dim=getattr(config, "linear_key_head_dim", 0),
-            linear_value_head_dim=getattr(config, "linear_value_head_dim", 0),
-            linear_conv_kernel_dim=getattr(config, "linear_conv_kernel_dim", 0),
             mrope_section=mrope_section,
             vision_config=vision_config,
             image_token_id=getattr(top, "image_token_id", -1),
@@ -229,4 +199,58 @@ class ModelConfig:
             weight_block_size=(getattr(top, "quantization_config", None) or {}).get(
                 "weight_block_size", [1, 1]
             )[0],
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MSglQwen3_5Config(ModelConfig):
+    layer_types: tuple[str, ...] | None = None
+    linear_num_key_heads: int = 0
+    linear_num_value_heads: int = 0
+    linear_key_head_dim: int = 0
+    linear_value_head_dim: int = 0
+    linear_conv_kernel_dim: int = 0
+
+    @property
+    def is_hybrid(self) -> bool:
+        return self.layer_types is not None and "linear_attention" in self.layer_types
+
+    @property
+    def num_kv_layers(self) -> int:
+        """Number of layers that own a real KV cache (full-attention layers)."""
+        if self.layer_types is None:
+            return self.num_layers
+        return sum(t in ("full_attention", "indexed_attention") for t in self.layer_types)
+
+    @property
+    def num_linear_layers(self) -> int:
+        if self.layer_types is None:
+            return 0
+        return sum(t == "linear_attention" for t in self.layer_types)
+
+    @property
+    def linear_key_dim(self) -> int:
+        return self.linear_num_key_heads * self.linear_key_head_dim
+
+    @property
+    def linear_value_dim(self) -> int:
+        return self.linear_num_value_heads * self.linear_value_head_dim
+
+    @property
+    def linear_conv_dim(self) -> int:
+        return 2 * self.linear_key_dim + self.linear_value_dim
+
+    @classmethod
+    def _from_hf(cls, config: PreTrainedConfig) -> MSglQwen3_5Config:
+        base = super()._from_hf(config)
+        config = getattr(config, "text_config", None) or config
+        layer_types = getattr(config, "layer_types", None)
+        return MSglQwen3_5Config(
+            **vars(base),
+            layer_types=tuple(layer_types) if layer_types is not None else None,
+            linear_num_key_heads=getattr(config, "linear_num_key_heads", 0),
+            linear_num_value_heads=getattr(config, "linear_num_value_heads", 0),
+            linear_key_head_dim=getattr(config, "linear_key_head_dim", 0),
+            linear_value_head_dim=getattr(config, "linear_value_head_dim", 0),
+            linear_conv_kernel_dim=getattr(config, "linear_conv_kernel_dim", 0),
         )

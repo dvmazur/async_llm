@@ -95,7 +95,7 @@ def check_schedule(forwards, mode):
 
 
 @torch.inference_mode()
-def mini_serving(args, cases):
+def mini_serving(args, cases, *, page_size=1):
     from .common import ROOT, save_json
     from .chains import count_moe_calls, check_moe_execution
 
@@ -111,6 +111,7 @@ def mini_serving(args, cases):
     from minisgl.core import SamplingParams
     from minisgl.llm import LLM
     from minisgl.env import ENV
+    from minisgl.utils import div_ceil
 
     class ArrivingLLM(LLM):
         def offline_receive_msg(self, blocking=False):
@@ -131,10 +132,12 @@ def mini_serving(args, cases):
     max_length = max(len(c["prompt_ids"]) + len(c["teacher_tokens"]) for c in cases)
     # No radix prefix reuse or chunking: ordinary upstream GDN supports neither.
     # This still uses each request's real KV and recurrent cache during decode.
+    # Every live request can have its own partially filled page.
+    pages_per_request = div_ceil(max_length + 16, page_size)
     llm = ArrivingLLM(
         args.model, quantization="fp8", max_running_req=len(cases), cache_type="naive",
         max_extend_tokens=max_length + len(cases), max_seq_len_override=max_length + 16,
-        num_page_override=(max_length + 16) * (len(cases) + 1),
+        page_size=page_size, num_page_override=pages_per_request * (len(cases) + 1),
         attention_backend="fi", use_pynccl=False, cuda_graph_bs=[], cuda_graph_max_bs=0,
         distributed_addr=f"tcp://127.0.0.1:{args.port}",
     )

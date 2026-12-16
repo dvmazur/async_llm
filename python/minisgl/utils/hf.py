@@ -1,6 +1,7 @@
 import functools
 import json
 import os
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from huggingface_hub import hf_hub_download, snapshot_download
@@ -27,7 +28,13 @@ def _check_chat_template_inplace(tokenizer: PreTrainedTokenizerBase, model_path)
     return tokenizer
 
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    # Qwen4-35B ships its tokenizer with the local checkpoint.
+    if os.path.isfile(os.path.join(model_path, "config.json")) and getattr(
+        _load_hf_config(model_path), "model_type", None
+    ) == "qwen4_moe":
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True, local_files_only=True)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
     _check_chat_template_inplace(tokenizer, model_path)
     return tokenizer
 
@@ -41,7 +48,7 @@ def load_processor(model_path: str):
     return processor
 
 
-class _RawConfig:
+class _RawConfig(Mapping[str, Any]):
     """Attribute-accessible wrapper around a raw ``config.json`` dict.
 
     Fallback for architectures the installed ``transformers`` cannot parse yet
@@ -52,6 +59,15 @@ class _RawConfig:
     def __init__(self, **kwargs: Any) -> None:
         for k, v in kwargs.items():
             setattr(self, k, _RawConfig._wrap(v))
+
+    def __getitem__(self, key: str) -> Any:
+        return self.__dict__[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.__dict__)
+
+    def __len__(self) -> int:
+        return len(self.__dict__)
 
     @staticmethod
     def _wrap(v: Any) -> Any:

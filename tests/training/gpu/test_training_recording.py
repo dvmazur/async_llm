@@ -23,8 +23,7 @@ def test_concurrent_recording_to_live_replay_and_accumulated_backward(
     factory, reference_logits, monkeypatch
 ):
     """Record through the real scheduler; validate replay with independent Torch math."""
-    if hasattr(modeling_qwen3_5, "FusedRMSNormGated"):
-        monkeypatch.setattr(modeling_qwen3_5, "FusedRMSNormGated", None)
+    monkeypatch.setattr(modeling_qwen3_5, "FusedRMSNormGated", None)
 
     async def run():
         reference = factory().cuda()

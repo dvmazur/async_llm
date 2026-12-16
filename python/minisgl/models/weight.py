@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import glob
 import re
+from collections.abc import Mapping
 from typing import Dict, Iterator, Tuple
 
 import safetensors
@@ -126,7 +127,6 @@ def load_weight(model_path: str, device: torch.device, *,
     """Streaming weight loader. Yields (name, tensor) pairs already sharded, merged,
     and on device. Peak CPU memory: one full tensor + a small merge buffer."""
     from .config import ModelConfig
-    from .register import uses_qwen4_adapter
 
     model_folder = download_hf_weight(model_path)
     hf_config = cached_load_hf_config(model_path)
@@ -137,7 +137,7 @@ def load_weight(model_path: str, device: torch.device, *,
     if quant_config and quantization is None:
         raise ValueError("Quantized checkpoint requires explicit quantization='fp8'")
     if quantization == "fp8":
-        if (not isinstance(quant_config, dict)
+        if (not isinstance(quant_config, Mapping)
                 or quant_config.get("quant_method") != "fp8"
                 or quant_config.get("fmt", "e4m3") != "e4m3"
                 or quant_config.get("activation_scheme") != "dynamic"
@@ -150,13 +150,6 @@ def load_weight(model_path: str, device: torch.device, *,
     # Buffer for merge groups: merged_key -> {slot: tensor}
     merge_buf: Dict[str, Dict[str, torch.Tensor]] = {}
     expert_buf: Dict[str, Dict[int, torch.Tensor]] = {}
-    architecture = config.architectures[0] if config.architectures else None
-    host_shards = set()
-    if uses_qwen4_adapter(architecture):
-        from .qwen4_exp_weights import load_ram_tables
-
-        yield from load_ram_tables(model_folder, hf_config.get_text_config(), consumed_shards=host_shards)
-        files.sort()  # Pack adjacent expert shards before advancing to later layers.
     for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for name in f.keys():
@@ -171,8 +164,6 @@ def load_weight(model_path: str, device: torch.device, *,
                         continue
                     if name.startswith("model.visual.") and not config.is_multimodal:
                         continue
-                if name in host_shards:
-                    continue
                 raw = f.get_tensor(name)
                 if raw.dtype == torch.float8_e4m3fn and quantization != "fp8":
                     raise ValueError(f"FP8 weight requires quantization='fp8': {name}")
@@ -181,8 +172,7 @@ def load_weight(model_path: str, device: torch.device, *,
                 name = name.removeprefix("language_model.")
                 tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config)
                 del raw
-                info = _get_merge_info(name)
-                if info is None:
+                if (info := _get_merge_info(name)) is None:
                     out = (name, tensor)
                 else:
                     merged_key, slot, all_slots = info

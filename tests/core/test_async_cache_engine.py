@@ -326,28 +326,15 @@ requires_e2e = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def real_engine():
-    from minisgl.distributed import DistributedInfo
-    from minisgl.engine import Engine, EngineConfig
+    from tests.core.e2e_model import build_engine
 
-    config = EngineConfig(
-        model_path=E2E_MODEL_PATH,
-        tp_info=DistributedInfo(rank=0, size=1),
-        dtype=torch.bfloat16,
-        max_running_req=8,
-        cuda_graph_bs=[2, 4],
-        cuda_graph_max_bs=4,
-        page_size=int(os.environ.get("MINISGL_TEST_PAGE_SIZE", "1")),
-        memory_ratio=0.7,
-        max_seq_len_override=2048,
-    )
-    return Engine(config)
+    return build_engine(E2E_MODEL_PATH)
 
 
 def _encode(text: str) -> torch.Tensor:
-    from transformers import AutoTokenizer
+    from tests.core.e2e_model import encode
 
-    tok = AutoTokenizer.from_pretrained(E2E_MODEL_PATH)
-    return tok.encode(text, return_tensors="pt").view(-1).to(torch.int32)
+    return encode(text, E2E_MODEL_PATH)
 
 
 @requires_e2e
