@@ -29,7 +29,7 @@ def check_moe_execution(storage, *, require_mixed=False):
 
 
 @contextmanager
-def count_moe_calls(enabled):
+def count_moe_calls(enabled, config=None):
     """Observe native expert execution, without changing routes or outputs."""
     counts = dict(prefill=0, decode=0, mixed=0)
     if not enabled:
@@ -37,6 +37,13 @@ def count_moe_calls(enabled):
         return
     import torch
     from minisgl.core import get_global_ctx
+    from minisgl.models.qwen4_config import Qwen4Config
+    if isinstance(config, Qwen4Config):
+        from .qwen4 import observe_grouped_mm
+        with observe_grouped_mm(counts):
+            yield counts
+        return
+
     import minisgl.moe.fused as moe
     original = moe.fused_experts_impl
     def observed(x, w1, w2, *args, **kwargs):
@@ -206,7 +213,7 @@ def mini_chains(args, cases):
     if args.disable_fla:
         gdn._fla_chunk = gdn._fla_recurrent = None
     try:
-        with torch.inference_mode(), count_moe_calls(args.require_moe) as moe_calls:
+        with torch.inference_mode(), count_moe_calls(args.require_moe, engine.config.model_config) as moe_calls:
             session = SharedCacheSession(engine)
             assert session.graph_runner is None, "chain profile explicitly selects eager execution"
             weights = engine.model.state_dict()

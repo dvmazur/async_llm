@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from . import qwen4
 from .suite import RunConfig, collect_profile
 
 
@@ -23,6 +24,8 @@ def _config(pytestconfig, request, flag, *, subdir=None, quantization="fp8", req
         pytest.fail(f"{flag} requests a GPU run, but CUDA is unavailable")
     output = request.getfixturevalue("fp8_output_root")
     fraction = pytestconfig.getoption("--fp8-reference-memory-fraction")
+    if fraction is None and qwen4.is_qwen4(model):
+        fraction = .96  # SGLang budget used by the single-GPU Qwen4 references.
     return RunConfig(output / subdir if subdir else output, model=model,
                     quantization=quantization, require_moe=require_moe,
                     reference_memory_fraction=fraction if fraction is not None else (.6 if require_moe else .15),
@@ -79,4 +82,21 @@ def shared_batched_artifacts(fp8_config):
 
 @pytest.fixture(scope="session")
 def full_graph_artifacts(fp8_config):
+    if qwen4.is_qwen4(fp8_config.model):
+        pytest.skip("Qwen4 currently supports eager execution only")
     return collect_profile(fp8_config, "shared-full-graph")
+
+
+@pytest.fixture(scope="session")
+def qwen4_tokenizer():
+    from minisgl.utils.hf import load_tokenizer
+    from .qwen4_forward import checkpoint_path
+
+    return load_tokenizer(checkpoint_path())
+
+
+@pytest.fixture(scope="session")
+def qwen4_short_cases(qwen4_tokenizer):
+    from .qwen4_forward import short_cases
+
+    return short_cases(qwen4_tokenizer)

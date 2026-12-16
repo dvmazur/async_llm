@@ -5,6 +5,7 @@ from transformers import PreTrainedConfig
 
 from .base import BaseLLMModel
 from .config import ModelConfig, MSglQwen3_5Config
+from .qwen4_config import Qwen4Config
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,8 @@ class ModelEntry:
 
 
 _MODEL_REGISTRY = {
+    "Qwen4ExpForConditionalGeneration": ModelEntry(".qwen4", "Qwen4ForCausalLM", Qwen4Config),
+    "Qwen4MoeForConditionalGeneration": ModelEntry(".qwen4", "Qwen4ForCausalLM", Qwen4Config),
     "LlamaForCausalLM": ModelEntry(".llama", "LlamaForCausalLM", ModelConfig),
     "Qwen2ForCausalLM": ModelEntry(".qwen2", "Qwen2ForCausalLM", ModelConfig),
     "Qwen3ForCausalLM": ModelEntry(".qwen3", "Qwen3ForCausalLM", ModelConfig),

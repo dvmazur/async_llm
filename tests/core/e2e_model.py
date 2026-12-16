@@ -8,7 +8,9 @@ from functools import cache
 import torch
 
 from minisgl.models.config import ModelConfig
-from minisgl.utils.hf import cached_load_hf_config, load_tokenizer
+from minisgl.models.qwen4_config import Qwen4Config
+from minisgl.utils import div_ceil
+from minisgl.utils.hf import cached_load_hf_config, load_processor, load_tokenizer
 
 
 @cache
@@ -17,7 +19,23 @@ def model_config(model_path: str) -> ModelConfig:
 
 
 def engine_kwargs(model_path: str, **defaults) -> dict:
-    return defaults
+    """Keep each suite's defaults unless the checkpoint needs the Qwen4 FP8 eager path."""
+    config = model_config(model_path)
+    if not isinstance(config, Qwen4Config):
+        return defaults
+    if config.quant_method != "fp8":
+        raise ValueError("Qwen4 E2E tests require an FP8 checkpoint")
+
+    page_size = int(os.environ.get("MINISGL_TEST_PAGE_SIZE", "16"))
+    if page_size <= 0:
+        raise ValueError("MINISGL_TEST_PAGE_SIZE must be positive")
+    # Flash-Next weights alone exceed the small-model fixtures' memory ratios on H200.
+    # Existing capacity overrides are expressed in single-token pages.
+    tokens = defaults.get("num_page_override", 8192)
+    defaults["num_page_override"] = div_ceil(tokens, page_size)
+    if defaults.get("attention_backend", "auto") == "auto":
+        defaults["attention_backend"] = "fi"
+    return dict(defaults, quantization="fp8", cuda_graph_bs=[], cuda_graph_max_bs=0, page_size=page_size)
 
 
 def build_engine(model_path: str, **overrides):
@@ -41,6 +59,9 @@ def build_engine(model_path: str, **overrides):
 
 @cache
 def get_tokenizer(model_path: str):
+    config = model_config(model_path)
+    if isinstance(config, Qwen4Config) and config.is_multimodal:
+        return load_processor(model_path).tokenizer
     return load_tokenizer(model_path)
 
 

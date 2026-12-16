@@ -29,7 +29,10 @@ mixed batches. It uses the inherited eight text prompts and twelve teacher
 positions, not a behavioral task. Select -k moe_chain or -k moe_serving to run
 one profile; supplying --fp8-moe-model with no filter opts into both profiles.
 SGLang's memory fraction can be selected with --fp8-reference-memory-fraction;
-the default is .15 for the primary/small control, .6 for the separate MoE model.
+the default is .15 for the primary/small control, .6 for the separate MoE model,
+and .96 for Qwen4 / Flash-Next. Use a trusted local Qwen4 checkpoint with a
+separate Transformers 5.26 reference interpreter. Shared-batched runs both phases
+eagerly on Qwen4. The full-graph profile is skipped for these checkpoints.
 No behavior benchmarks, free generation, answer scoring, or dataset downloads
 are part of these tests. Ordinary mixed/sequential serving and the inherited
 image tests remain as separate, explicit profiles.
