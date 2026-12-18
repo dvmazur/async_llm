@@ -9,24 +9,29 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-import io
 import json
-from pathlib import Path
 import time
+from contextlib import nullcontext
+from dataclasses import asdict, replace
+from pathlib import Path
 
 import torch
-from PIL import Image
+from minisgl.llm import AsyncLLM
+from minisgl.parquet_images import image_inputs, pixel_digest
+from minisgl.shared_cache import AsyncContext
+from minisgl.training import RecordedAsyncLLM
 from transformers import AutoProcessor
 
-from contextlib import nullcontext
-from dataclasses import asdict
-from minisgl.training import RecordedAsyncLLM
-from minisgl_examples.training.recording import record_sample, build_training_example
 from minisgl_examples.demos.async_thoughts.demo import Prompting
-from minisgl_examples.demos.async_thoughts.engine import encode, ends_with_double_newline, single_token_id, vocab_id_or_none
-from minisgl.llm import AsyncLLM
-from minisgl.shared_cache import AsyncContext
-from .dataset import DATASET_SHA256
+from minisgl_examples.demos.async_thoughts.engine import (
+    encode,
+    ends_with_double_newline,
+    single_token_id,
+    vocab_id_or_none,
+)
+from minisgl_examples.training.recording import build_training_example, record_sample
+
+from .dataset import DATASET_FILE, DATASET_REPO, DATASET_REVISION, DATASET_SHA256, dataset_path
 
 REMINDER = ' ... [SYSTEM: additional user input detected; recheck the updated image]\n'
 PROTOCOL = 'four_blocks_image_replace_suffix_probe_v2'
@@ -34,7 +39,7 @@ PROTOCOL = 'four_blocks_image_replace_suffix_probe_v2'
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--dataset', type=Path, required=True)
+    p.add_argument('--dataset', type=Path, help='Local pinned Parquet (default: DATASET or Hugging Face)')
     p.add_argument('--model-name', default='Qwen/Qwen3.8-27B')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--k-steps', type=int, default=64, help='Thinker tokens before replacement; 0=corrected from start, -1=never')
@@ -84,21 +89,6 @@ def sample(logits, forbidden, a):
     return int(torch.multinomial(scores.softmax(-1), 1))
 
 
-def image_inputs(processor, asset, max_pixels):
-    with Image.open(io.BytesIO(asset['bytes'])) as im:
-        picture = im.convert('RGB')
-    values = processor(text='<|vision_start|>'+processor.image_token+'<|vision_end|>\n',
-                       images=picture, return_tensors='pt',
-                       images_kwargs={'size': {'shortest_edge': 65536, 'longest_edge': max_pixels}})
-    ids = values['input_ids'].flatten().to(torch.int32)
-    image_id = processor.tokenizer.convert_tokens_to_ids(processor.image_token)
-    types = values.get('mm_token_type_ids', (ids == image_id).long()).flatten()
-    if int((types == 1).sum()) == 0:
-        raise ValueError('Processor produced no image tokens')
-    return {'input_ids': ids, 'pixel_values': values['pixel_values'],
-            'image_grid_thw': values['image_grid_thw'], 'mm_token_type_ids': types}
-
-
 def prepare_pair(processor, row, a):
     pair = {s: image_inputs(processor, row['inputs']['image_'+s], a.max_image_pixels)
             for s in ('before', 'after')}
@@ -106,6 +96,29 @@ def prepare_pair(processor, row, a):
         if not torch.equal(pair['before'][field], pair['after'][field]):
             raise ValueError(f'Image processor parity mismatch: {row["id"]}/{field}')
     return pair
+
+
+def serialize_trace(trace, image_blocks, source):
+    """Keep request order and replay metadata, referring each image prefill to its dataset input."""
+    data = asdict(replace(trace, batches=[]))
+    data["parquet_images"] = source
+    for batch in trace.batches:
+        requests = []
+        for req in batch.requests:
+            pixels = req.pixel_values
+            if pixels is None:
+                requests.append(asdict(req))
+                continue
+            request = asdict(replace(req, pixel_values=None))
+            request["pixel_values"] = {
+                "column": image_blocks[req.write_to],
+                "shape": pixels.shape,
+                "dtype": pixels.dtype,
+                "sha256": pixel_digest(pixels.to_tensor()),
+            }
+            requests.append(request)
+        data["batches"].append({"step": batch.step, "kind": batch.kind, "requests": requests})
+    return data
 
 
 async def replace_image(llm, old_image, prompt, prepared, contexts):
@@ -194,7 +207,7 @@ class SuffixProbe:
                 'elapsed_seconds': self.elapsed_seconds}
 
 
-async def generate(llm, tokenizer, inputs, pair, a, samples=None):
+async def generate(llm, tokenizer, inputs, pair, a, samples=None, *, image_blocks=None):
     # Only the input subrecord enters generation, never labels or provenance.
     question = inputs['text_shard_1']
     if a.k_steps == 0:
@@ -213,6 +226,8 @@ async def generate(llm, tokenizer, inputs, pair, a, samples=None):
     try:
         await llm.forward(encode(prompting.input_prompt, tokenizer), write_to=prompt, return_logits=False)
         await llm.prefill_block(**pair['after' if injected else 'before'], cache_view=[prompt], write_to=image)
+        if image_blocks is not None:
+            image_blocks[image.block_id] = "image_after" if injected else "image_before"
         await llm.forward(encode(prompting.thinker_output_prefix, tokenizer), [prompt,image,thinker], return_logits=False)
         await llm.forward(encode(prompting.writer_output_prefix, tokenizer), [prompt,image,thinker,writer], return_logits=False)
         nn = single_token_id('\n\n', tokenizer)
@@ -260,6 +275,8 @@ async def generate(llm, tokenizer, inputs, pair, a, samples=None):
                                       [prompt], write_to=prompt, return_logits=False)
                 blocks.remove(image)  # replace_image owns freeing the old block
                 image = await replace_image(llm,image,prompt,pair['after'],contexts.values())
+                if image_blocks is not None:
+                    image_blocks[image.block_id] = "image_after"
                 blocks.append(image)
                 if a.shard_to_thinker:
                     queued['thinker'] = await note('thinker',
@@ -316,6 +333,7 @@ async def generate(llm, tokenizer, inputs, pair, a, samples=None):
 
 async def run(a):
     import pyarrow.parquet as pq
+    a.dataset = dataset_path(a.dataset)
     if hashlib.sha256(a.dataset.read_bytes()).hexdigest() != DATASET_SHA256:
         raise ValueError("Expected the pinned diverse_corrections_v3 Parquet")
     indices = pq.read_table(a.dataset, columns=["id"]).column("id").to_pylist()
@@ -345,8 +363,10 @@ async def run(a):
             torch.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
             samples = None if a.unrecorded else {}
+            image_blocks = None if a.unrecorded else {}
             with (nullcontext(llm) if a.unrecorded else RecordedAsyncLLM(llm)) as engine:
-                result = await generate(engine, processor.tokenizer, row["inputs"], pair, a, samples)
+                result = await generate(engine, processor.tokenizer, row["inputs"], pair, a, samples,
+                                        image_blocks=image_blocks)
                 if samples is not None:
                     example = build_training_example(engine, samples)
                     trace = example.pop("trace")
@@ -357,7 +377,14 @@ async def run(a):
                     for role, block in result["role_blocks"].items():
                         if by_block[block] != result["token_ids"][role]:
                             raise ValueError(f"Misaligned targets for {role}")
-                    result.update(trace=asdict(trace), **example)
+                    source = {
+                        "repo": DATASET_REPO, "revision": DATASET_REVISION, "file": DATASET_FILE,
+                        "sha256": DATASET_SHA256, "id": row["id"],
+                        "processor": a.model_name,
+                        "processor_revision": processor.tokenizer.init_kwargs.get("_commit_hash"),
+                        "max_image_pixels": a.max_image_pixels,
+                    }
+                    result.update(trace=serialize_trace(trace, image_blocks, source), **example)
             result.update(model=a.model_name, sample_seed=seed, id=row["id"], idx=idx,
                           protocol=PROTOCOL, dataset_sha256=DATASET_SHA256,
                           config=vars(a), labels=row["labels"])
