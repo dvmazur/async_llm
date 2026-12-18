@@ -78,6 +78,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--lora-adapter-path",
+        type=str,
+        default=None,
+        help="Local PEFT LoRA adapter directory to merge into the base model at load time.",
+    )
+
+    parser.add_argument(
         "--dtype",
         type=str,
         default="auto",
@@ -237,6 +244,8 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
 
     if kwargs["model_path"].startswith("~"):
         kwargs["model_path"] = os.path.expanduser(kwargs["model_path"])
+    if kwargs["lora_adapter_path"] and kwargs["lora_adapter_path"].startswith("~"):
+        kwargs["lora_adapter_path"] = os.path.expanduser(kwargs["lora_adapter_path"])
 
     if kwargs["model_source"] == "modelscope":
         model_path = kwargs["model_path"]

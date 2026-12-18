@@ -158,6 +158,8 @@ class Engine:
         if config.quantization not in (None, "fp8"):
             raise ValueError(f"Unsupported quantization: {config.quantization}")
         if config.use_dummy_weight:
+            if config.lora_adapter_path is not None:
+                raise ValueError("LoRA adapter merging requires checkpoint weights")
             if config.quantization is not None:
                 raise ValueError("FP8 requires a serialized checkpoint, not dummy weights")
             return {
@@ -171,7 +173,8 @@ class Engine:
                     v.float() if config.quantization == "fp8" and k.endswith("_scale_inv")
                     else v.to(self.dtype))
                 for k, v in load_weight(config.model_path, self.device,
-                                        quantization=config.quantization)
+                                        quantization=config.quantization,
+                                        lora_adapter_path=config.lora_adapter_path)
             }
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig, cache_per_page: int) -> int:

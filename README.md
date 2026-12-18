@@ -46,6 +46,27 @@ uv pip install -e ".[dev]"
 Some kernels are JIT-compiled, so make sure the CUDA Toolkit (`nvcc`) matches your driver.
 You can also use the provided [`Dockerfile`](./Dockerfile).
 
+## PEFT LoRA inference
+
+Mini-SGL can merge a local PEFT LoRA adapter into the base model while loading
+weights. The adapter is applied as W + (B @ A) * (lora_alpha / r) before
+tensor-parallel sharding and fused-projection packing:
+
+<pre>
+from minisgl.llm import AsyncLLM
+
+llm = AsyncLLM(
+    "Qwen/Qwen3.5-4B",
+    lora_adapter_path="/models/my-lora-adapter",
+)
+</pre>
+
+The adapter directory must contain adapter_config.json and one or more
+adapter_model*.safetensors files. The merge path accepts ordinary LoRA adapters. It rejects adapter bias, DoRA,
+rank-stabilized scaling, per-module rank/alpha patterns, and quantized base weights.
+
+For the server, pass --lora-adapter-path /models/my-lora-adapter.
+
 ## Example: think and speak at the same time
 
 A "thinker" coroutine reasons in the background. After each finished paragraph, a "writer" gives

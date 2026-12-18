@@ -123,12 +123,18 @@ def _get_expert_stack_info(key: str) -> tuple[str, int] | None:
 
 
 def load_weight(model_path: str, device: torch.device, *,
-                quantization: str | None = None) -> Iterator[Tuple[str, torch.Tensor]]:
+                quantization: str | None = None,
+                lora_adapter_path: str | None = None) -> Iterator[Tuple[str, torch.Tensor]]:
     """Streaming weight loader. Yields (name, tensor) pairs already sharded, merged,
     and on device. Peak CPU memory: one full tensor + a small merge buffer."""
     from .config import ModelConfig
     from .qwen4_config import Qwen4Config
 
+    if lora_adapter_path is not None and quantization is not None:
+        raise ValueError("LoRA merge requires unquantized base weights")
+    from minisgl.lora import load_lora_deltas
+
+    lora_deltas = load_lora_deltas(lora_adapter_path) if lora_adapter_path else {}
     model_folder = download_hf_weight(model_path)
     hf_config = cached_load_hf_config(model_path)
     config = ModelConfig.from_hf(hf_config)
@@ -179,6 +185,15 @@ def load_weight(model_path: str, device: torch.device, *,
                 if config.is_hybrid:
                     name = name.replace("model.language_model.", "model.", 1)
                 name = name.removeprefix("language_model.")
+                if name.endswith(".weight") and name in lora_deltas:
+                    b, a, scale = lora_deltas.pop(name)
+                    if tuple(b.shape[:1]) + tuple(a.shape[1:]) != tuple(raw.shape):
+                        raise ValueError(
+                            f"LoRA shape mismatch for {name}: B={tuple(b.shape)}, "
+                            f"A={tuple(a.shape)}, base={tuple(raw.shape)}"
+                        )
+                    delta = torch.matmul(b.to(device), a.to(device)) * scale
+                    raw = (raw.float() + delta).to(raw.dtype)
                 tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config)
                 del raw
                 if (info := _get_merge_info(name)) is None:
@@ -204,5 +219,7 @@ def load_weight(model_path: str, device: torch.device, *,
                 else:  # Normal dense model
                     yield out[0], out[1]
 
+    if lora_deltas:
+        raise ValueError(f"LoRA adapter targets were not found in base model: {sorted(lora_deltas)}")
     assert not merge_buf, f"Incomplete merge groups in checkpoint: {list(merge_buf.keys())}"
     assert not expert_buf, f"Incomplete expert tensors in checkpoint: {list(expert_buf.keys())}"
