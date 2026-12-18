@@ -280,7 +280,8 @@ class SharedCacheSession:
             sc_rope_base = None
             self.sc_gdn = None
 
-        self.sc_attn = SharedCacheAttention(
+        attention_type = getattr(engine.model.model, "shared_attention_type", SharedCacheAttention)
+        self.sc_attn = attention_type(
             kv_cache=self.kv_cache,
             cos_sin_cache=self._cos_sin_cache,
             num_qo_heads=num_qo_heads,
@@ -344,6 +345,7 @@ class SharedCacheSession:
     def free_block(self, block: CacheBlock) -> None:
         """Return a block's pages to the engine's page allocator and reset it."""
         self._validate_block(block)
+        self.kv_cache.on_block_released(block.block_id)
         page_starts = block.clear()
         if page_starts:
             self.page_allocator.free_pages(
@@ -388,6 +390,7 @@ class SharedCacheSession:
                 position_shift=left_span,
             )
 
+        self.kv_cache.on_blocks_merged(merged, left, right)
         self._finish_block_merge(
             destination=merged,
             left=left,
@@ -430,6 +433,7 @@ class SharedCacheSession:
                     position_shift=left_span,
                 )
 
+        self.kv_cache.on_blocks_merged(left, left, right)
         self._finish_block_merge(
             destination=left,
             left=left,
@@ -522,13 +526,7 @@ class SharedCacheSession:
         destination_slots = destination.token_slots_tensor()[
             destination_start : destination_start + source_slots.numel()
         ].to(torch.int64)
-        for layer_idx in range(self.kv_cache.num_layers):
-            k_cache = self.kv_cache.k_cache(layer_idx)
-            v_cache = self.kv_cache.v_cache(layer_idx)
-            k_flat = k_cache.reshape(-1, *k_cache.shape[2:])
-            v_flat = v_cache.reshape(-1, *v_cache.shape[2:])
-            k_flat.index_copy_(0, destination_slots, k_flat.index_select(0, source_slots))
-            v_flat.index_copy_(0, destination_slots, v_flat.index_select(0, source_slots))
+        self.kv_cache.copy_slots(source_slots, destination_slots)
 
     def _shift_keys_(
         self,

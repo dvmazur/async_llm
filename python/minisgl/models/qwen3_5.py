@@ -14,13 +14,13 @@ from .qwen3_5_mrope import get_rope_index
 from .utils import GatedMLP
 
 if TYPE_CHECKING:
-    from .config import ModelConfig
+    from .config import MSglQwen3_5Config
 
 
 class Qwen3_5DecoderLayer(BaseOP):
     mlp_cls = GatedMLP
 
-    def __init__(self, config: ModelConfig, layer_id: int, kv_idx: int, linear_idx: int):
+    def __init__(self, config: MSglQwen3_5Config, layer_id: int, kv_idx: int, linear_idx: int):
         assert config.layer_types is not None
         if config.layer_types[layer_id] == "linear_attention":
             self.linear_attn = Qwen3_5GatedDeltaNet(config, linear_idx)
@@ -49,10 +49,50 @@ class Qwen3_5DecoderLayer(BaseOP):
         return x, residual
 
 
+# Share image embedding placement and mRoPE positions across Qwen3.5, Qwen4 and Flash-Next.
+def multimodal_embeddings(model, input_ids, pixel_values, image_grid_thw, mm_token_type_ids):
+    x = model.embed_tokens.forward(input_ids)
+    assert (pixel_values is None) == (image_grid_thw is None)
+    batch = get_global_ctx().batch
+    # The caller (SharedCacheSession) may have precomputed the positions in the
+    # write block's frame -- they are then already offset past whatever the block
+    # held, which zero-based ``get_rope_index`` output cannot express.
+    mrope_positions: torch.Tensor | None = batch.mrope_positions
+    # Tower output either arrives precomputed (chunked prefill, which slices it per
+    # chunk) or is produced here.  Embeddings scatter into the image-token positions
+    # in order, so several requests' images concatenate like several images of one.
+    image_embeds = batch.image_embeds
+    if image_embeds is None and pixel_values is not None:
+        image_embeds = model.visual.forward(pixel_values, image_grid_thw)  # (n_img, hidden)
+    if image_embeds is not None:
+        assert mm_token_type_ids is not None
+        image_mask = mm_token_type_ids == 1  # 0 - text, 1 - image, 2 - video, etc
+        if batch.image_embeds_token_aligned:
+            x = torch.where(image_mask[:, None], image_embeds.to(x.dtype), x)
+        else:
+            x = x.clone()
+            x[image_mask] = image_embeds.to(x.dtype)
+        if mrope_positions is None:
+            assert pixel_values is not None, "precomputed embeds need mrope_positions"
+            # This fallback reads the batch as ONE sequence: get_rope_index knows
+            # no request boundaries and mrope_span_override is a single scalar.
+            # A batch must therefore arrive with per-request positions already
+            # computed (``SharedCacheSession.prefill_batch`` always does).
+            assert batch.size == 1, (
+                "batching multimodal prefills requires precomputed mrope_positions"
+            )
+            spatial_merge_size = model.config.vision_config.spatial_merge_size
+            mrope_positions = get_rope_index(
+                input_ids, mm_token_type_ids, spatial_merge_size, image_grid_thw
+            )
+            batch.mrope_span_override = int(mrope_positions.max().item()) + 1
+    return x, mrope_positions
+
+
 class Qwen3_5Model(BaseOP):
     decoder_layer_cls = Qwen3_5DecoderLayer
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: MSglQwen3_5Config):
         assert config.layer_types is not None
         self.config = config
         self.embed_tokens = VocabParallelEmbedding(
@@ -84,41 +124,8 @@ class Qwen3_5Model(BaseOP):
         image_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = self.embed_tokens.forward(input_ids)
-        assert (pixel_values is None) == (image_grid_thw is None)
-        batch = get_global_ctx().batch
-        # The caller (SharedCacheSession) may have precomputed the positions in the
-        # write block's frame -- they are then already offset past whatever the block
-        # held, which zero-based ``get_rope_index`` output cannot express.
-        mrope_positions: torch.Tensor | None = batch.mrope_positions
-        # Tower output either arrives precomputed (chunked prefill, which slices it per
-        # chunk) or is produced here.  Embeddings scatter into the image-token positions
-        # in order, so several requests' images concatenate like several images of one.
-        image_embeds = batch.image_embeds
-        if image_embeds is None and pixel_values is not None:
-            image_embeds = self.visual.forward(pixel_values, image_grid_thw)  # (n_img, hidden)
-        if image_embeds is not None:
-            assert mm_token_type_ids is not None
-            image_mask = mm_token_type_ids == 1  # 0 - text, 1 - image, 2 - video, etc
-            if batch.image_embeds_token_aligned:
-                x = torch.where(image_mask[:, None], image_embeds.to(x.dtype), x)
-            else:
-                x = x.clone()
-                x[image_mask] = image_embeds.to(x.dtype)
-            if mrope_positions is None:
-                assert pixel_values is not None, "precomputed embeds need mrope_positions"
-                # This fallback reads the batch as ONE sequence: get_rope_index knows
-                # no request boundaries and mrope_span_override is a single scalar.
-                # A batch must therefore arrive with per-request positions already
-                # computed (``SharedCacheSession.prefill_batch`` always does).
-                assert batch.size == 1, (
-                    "batching multimodal prefills requires precomputed mrope_positions"
-                )
-                spatial_merge_size = self.config.vision_config.spatial_merge_size
-                mrope_positions = get_rope_index(
-                    input_ids, mm_token_type_ids, spatial_merge_size, image_grid_thw
-                )
-                batch.mrope_span_override = int(mrope_positions.max().item()) + 1
+        x, mrope_positions = multimodal_embeddings(
+            self, input_ids, pixel_values, image_grid_thw, mm_token_type_ids)
         residual: torch.Tensor | None = None
         for layer in self.layers.op_list:
             x, residual = layer.forward(x, residual, mrope_positions)
@@ -128,7 +135,7 @@ class Qwen3_5Model(BaseOP):
 class Qwen3_5ForCausalLM(BaseLLMModel):
     model_cls = Qwen3_5Model
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: MSglQwen3_5Config):
         self.model = self.model_cls(config)
         self.lm_head = ParallelLMHead(
             num_embeddings=config.vocab_size,

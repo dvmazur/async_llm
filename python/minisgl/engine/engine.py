@@ -8,11 +8,12 @@ from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from minisgl.distributed.partition import validate_model_partition
-from minisgl.kvcache import GDNStatePool, PageAllocator, create_kvcache_pool
+from minisgl.kvcache import GDNStatePool, PageAllocator
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
+from minisgl.models.config import MSglQwen3_5Config
 from minisgl.moe import create_moe_backend
-from minisgl.utils import div_even, init_logger, torch_dtype
+from minisgl.utils import init_logger, torch_dtype
 
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
@@ -57,6 +58,7 @@ class Engine:
 
         # Reserve rank-local recurrent pools before sizing the shared KV pool.
         if config.model_config.is_hybrid:
+            assert isinstance(config.model_config, MSglQwen3_5Config)
             self.ctx.gdn_state = GDNStatePool(
                 model_config=config.model_config,
                 max_running_req=config.max_running_req + 1,
@@ -65,15 +67,12 @@ class Engine:
             )
 
         # ======================= KV cache initialization ========================
-        self.num_pages = self._determine_num_pages(local_init_free_memory, config)
-        num_tokens = self.num_pages * config.page_size
-        self.ctx.kv_cache = self.kv_cache = create_kvcache_pool(
-            model_config=config.model_config,
-            num_pages=self.num_pages + 1,  # +1 for dummy page
-            page_size=config.page_size,
-            device=self.device,
-            dtype=self.dtype,
+        layout = self.model.kv_cache_layout(
+            config.model_config, config.page_size, self.dtype, config.tp_info.size
         )
+        self.num_pages = self._determine_num_pages(local_init_free_memory, config, layout.bytes_per_page)
+        num_tokens = self.num_pages * config.page_size
+        self.ctx.kv_cache = self.kv_cache = layout.allocate(self.num_pages + 1, self.device)  # dummy page
 
         # Main page cache: the page-aligned pool over the real KV pages.  The
         # live scheduler manages its own CacheManager; standalone in-process
@@ -167,24 +166,17 @@ class Engine:
             }
         else:
             return {
-                k: (v if v.dtype == torch.float8_e4m3fn else
+                # PLE hash multipliers and offsets must stay integer-valued.
+                k: (v if v.dtype == torch.float8_e4m3fn or not v.is_floating_point() else
                     v.float() if config.quantization == "fp8" and k.endswith("_scale_inv")
                     else v.to(self.dtype))
                 for k, v in load_weight(config.model_path, self.device,
                                         quantization=config.quantization)
             }
 
-    def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
+    def _determine_num_pages(self, old_free_memory: int, config: EngineConfig, cache_per_page: int) -> int:
         self._sync_get_memory()
         new_free_memory = get_free_memory(self.device)
-        cache_per_page = (
-            2  # key + value
-            * config.model_config.head_dim
-            * div_even(config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True)
-            * config.page_size
-            * self.dtype.itemsize
-            * config.model_config.num_kv_layers
-        )
         num_pages = config.num_page_override
         if num_pages is None:
             model_memory = old_free_memory - new_free_memory

@@ -6,7 +6,6 @@ from minisgl.utils import Registry
 
 if TYPE_CHECKING:
     import torch
-    from minisgl.models import ModelConfig
 
 from .base import (
     BaseCacheHandle,
@@ -24,27 +23,6 @@ class CacheManagerCreator(Protocol):
 
 
 SUPPORTED_CACHE_MANAGER = Registry[CacheManagerCreator]("Cache Manager")
-
-
-def create_kvcache_pool(
-    model_config: ModelConfig,
-    num_pages: int,
-    page_size: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> BaseKVCachePool:
-    from .mha_pool import MHAKVCache  # TODO: support other variants (e.g. MLA)
-
-    return MHAKVCache(
-        num_kv_heads=model_config.num_kv_heads,
-        num_pages=num_pages,
-        page_size=page_size,
-        # Hybrid models (e.g. Qwen3.5) only KV-cache their full-attention layers.
-        num_layers=model_config.num_kv_layers,
-        head_dim=model_config.head_dim,
-        device=device,
-        dtype=dtype,
-    )
 
 
 @SUPPORTED_CACHE_MANAGER.register("naive")
@@ -66,7 +44,6 @@ def create_prefix_cache(device: torch.device, type: str) -> BasePrefixCache:
 
 
 __all__ = [
-    "create_kvcache_pool",
     "create_prefix_cache",
     "BaseKVCachePool",
     "BaseCacheHandle",

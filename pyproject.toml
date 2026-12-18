@@ -29,6 +29,10 @@ dependencies = [
     "torch==2.13.0+cu130",
     "torchvision==0.28.0+cu130",
     "transformers>=5.12.0,<=6",
+    "kernels==0.15.2",
+    # Imports used by the tokenizer module shipped with the Qwen4 processor.
+    "tiktoken>=0.14; python_version >= '3.11'",
+    "xgrammar>=0.2.7; python_version >= '3.11'",
     "flashinfer-python==0.6.17",
     # GDN graph adapters call internal FLA JIT bodies; upgrade only with adapter tests.
     # This release also pins its kernel package, fla-core, to exactly 0.5.2.

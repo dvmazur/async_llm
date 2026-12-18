@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from minisgl.core import Context
 from minisgl.distributed import DistributedInfo
-from minisgl.models.config import ModelConfig
+from minisgl.models.config import ModelConfig, MSglQwen3_5Config
 from minisgl.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5Model
 from minisgl.models.qwen3_5_moe import (
     Qwen3_5MoeDecoderLayer,
@@ -118,6 +118,7 @@ def _set_single_rank_globals(monkeypatch) -> None:
 def test_qwen3_5_moe_config_and_registry(monkeypatch):
     _set_single_rank_globals(monkeypatch)
     config = ModelConfig.from_hf(_tiny_hf_config())
+    assert isinstance(config, MSglQwen3_5Config)
 
     assert config.model_type == "qwen3_5_moe_text"
     assert config.architectures == ["Qwen3_5MoeForConditionalGeneration"]
@@ -168,7 +169,7 @@ def test_qwen3_5_moe_config_and_registry(monkeypatch):
 def test_qwen3_5_moe_mlp_matches_transformers(monkeypatch):
     _set_single_rank_globals(monkeypatch)
     hf_config = _tiny_hf_config().text_config
-    config = ModelConfig.from_hf(hf_config)
+    config = MSglQwen3_5Config.from_hf(hf_config)
 
     torch.manual_seed(7)
     reference = HFQwen3_5MoeSparseMoeBlock(hf_config)

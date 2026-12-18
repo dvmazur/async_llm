@@ -3,8 +3,7 @@
 Gated on a GPU and on ``Qwen/Qwen3.5-0.8B`` being loadable through
 ``transformers``.  The HF ground truth (prompts, a greedy continuation, and
 last-token logits) is computed in-process in fp32 on CUDA if available (else
-CPU) before the engine initializes its KV pool -- the reference model is then
-freed -- and compared against:
+CPU) after the engine initializes its KV pool.
 
   - single-worker AR over an image prompt greedy-matches HF ``generate``;
   - a 2-worker (thinker/writer-style) group over the image prompt decodes coherent, distinct streams;
@@ -44,8 +43,8 @@ def _make_hf_reference():
     """HF ground truth: one- and two-image prompts, a greedy continuation of the
     single-image prompt, HF's last-token logits for the two-image prompt and incremental encoding.
 
-    Returns CPU tensors; the reference model is released before we return so its
-    fp32 weights are not resident when the engine sizes its KV pool.
+    Returns the reference logits on CPU.  ``_make_hf_model`` keeps the fp32
+    model cached for reuse.
     """
     model, processor = _make_hf_model()
     one, two = _make_hf_inputs(processor, 1), _make_hf_inputs(processor, 2)
@@ -83,10 +82,17 @@ def _build_async_engine():
     engine = Engine(engine_config)  # Engine asserts that cuda is not initialized, so it is created first
     ref = _make_hf_reference()  # compute reference model after engine is already initialized
     session = SharedCacheSession(engine)
-    config = engine_config.model_config
-    async_engine = AsyncCacheEngine(engine, session=session)
-    llm = AsyncLLM(_MODEL_ID, engine=engine, async_engine=async_engine, dtype=torch.bfloat16)
-    return llm, engine, session, ref, config
+    return session, ref, engine_config.model_config
+
+
+async def _run_async(session, scenario, *args):
+    # Each asyncio.run owns a new loop. Only the engine and session can be shared.
+    engine = session.engine
+    llm = AsyncLLM(engine=engine, async_engine=AsyncCacheEngine(engine, session=session))
+    try:
+        return await scenario(llm, *args)
+    finally:
+        await llm.close()
 
 
 def _make_synthetic_image_block(config, h: int, w: int, seed: int):
@@ -109,15 +115,13 @@ def _make_synthetic_image_block(config, h: int, w: int, seed: int):
     return ids, pixel_values, grid, mm_token_type_ids
 
 
-def test_ar_image_single_worker_matches_hf_greedy():
-    _, engine, session, ref, mc = _build_async_engine()
-    input_ids = ref["one"]["input_ids"][0].to(torch.int32)
-    mm_token_type_ids = ref["one"]["mm_token_type_ids"][0]
-    pixel_values = ref["one"]["pixel_values"].float()
-    grid = ref["one"]["image_grid_thw"]
+# Qwen4 and Flash-Next reuse these scenarios with their own sessions and HF references.
+def _greedy_after_image(session, image, num_tokens):
+    input_ids = image["input_ids"][0].to(torch.int32)
+    mm_token_type_ids = image["mm_token_type_ids"][0]
+    pixel_values = image["pixel_values"].float()
+    grid = image["image_grid_thw"]
 
-    hf_greedy_ids = ref["greedy_ids"]
-    N = len(hf_greedy_ids)
     prompt = session.create_block()
     first = int(session.prefill_block(
         prompt, input_ids, mm_token_type_ids=mm_token_type_ids, pixel_values=pixel_values, image_grid_thw=grid,
@@ -126,22 +130,30 @@ def test_ar_image_single_worker_matches_hf_greedy():
     group = WorkerGroup(cache_structure=[[prompt, gen]], write_to=[gen])
     ar_greedy_ids = [first]
     cur = torch.tensor([first], dtype=torch.int32)
-    for _ in range(N - 1):
+    for _ in range(num_tokens - 1):
         cur = session.decode_step(group, cur).argmax(-1).to(torch.int32)
         ar_greedy_ids.append(int(cur[0]))
+    return ar_greedy_ids
+
+
+def test_ar_image_single_worker_matches_hf_greedy():
+    session, ref, _ = _build_async_engine()
+    hf_greedy_ids = ref["greedy_ids"]
+    ar_greedy_ids = _greedy_after_image(session, ref["one"], len(hf_greedy_ids))
+    # Fails on H200, including upstream 1440fa3. At step 9, HF FP32 slightly favors 440.
+    # HF BF16 gives 421 and 440 equal logits. Mini scores 421 higher by 0.125.
     assert ar_greedy_ids == hf_greedy_ids, f"AR {ar_greedy_ids}\nHF {hf_greedy_ids}"
 
 
-def test_ar_image_decode_into_image_block_matches_hf_greedy():
+def _greedy_into_image_block(session, image, num_tokens):
     """Same greedy continuation, but decoding *into* the image block itself: the
     block's mRoPE span (compressed by the image, so != num_tokens) has to advance
     by one per decoded token, or every step would rotate at the same position."""
-    _, engine, session, ref, mc = _build_async_engine()
     prompt = session.create_block()
     first = int(session.prefill_block(
-        prompt, ref["one"]["input_ids"][0].to(torch.int32),
-        mm_token_type_ids=ref["one"]["mm_token_type_ids"][0],
-        pixel_values=ref["one"]["pixel_values"].float(), image_grid_thw=ref["one"]["image_grid_thw"],
+        prompt, image["input_ids"][0].to(torch.int32),
+        mm_token_type_ids=image["mm_token_type_ids"][0],
+        pixel_values=image["pixel_values"].float(), image_grid_thw=image["image_grid_thw"],
     )[0].argmax().item())
     span_after_prefill = prompt.mrope_span
     assert span_after_prefill < prompt.num_tokens, "the image must compress the mRoPE frame"
@@ -149,19 +161,27 @@ def test_ar_image_decode_into_image_block_matches_hf_greedy():
     group = WorkerGroup(cache_structure=[[prompt]], write_to=[prompt])
     ar_greedy_ids = [first]
     cur = torch.tensor([first], dtype=torch.int32)
-    for _ in range(len(ref["greedy_ids"]) - 1):
+    for _ in range(num_tokens - 1):
         cur = session.decode_step(group, cur).argmax(-1).to(torch.int32)
         ar_greedy_ids.append(int(cur[0]))
-    assert ar_greedy_ids == ref["greedy_ids"], f"AR {ar_greedy_ids}\nHF {ref['greedy_ids']}"
-    assert prompt.mrope_span == span_after_prefill + len(ref["greedy_ids"]) - 1
+    assert prompt.mrope_span == span_after_prefill + num_tokens - 1
+    return ar_greedy_ids
 
 
-def test_ar_image_two_workers_decode():
-    _, engine, session, ref, mc = _build_async_engine()
-    input_ids = ref["one"]["input_ids"][0].to(torch.int32)
-    mm_token_type_ids = ref["one"]["mm_token_type_ids"][0]
-    pixel_values = ref["one"]["pixel_values"].float()
-    grid = ref["one"]["image_grid_thw"]
+def test_ar_image_decode_into_image_block_matches_hf_greedy():
+    session, ref, _ = _build_async_engine()
+    hf_greedy_ids = ref["greedy_ids"]
+    ar_greedy_ids = _greedy_into_image_block(session, ref["one"], len(hf_greedy_ids))
+    # Fails on H200, including upstream 1440fa3. At step 9, HF FP32 slightly favors 440.
+    # Mini and HF BF16 give 421 and 440 equal logits, so argmax picks 421.
+    assert ar_greedy_ids == hf_greedy_ids, f"AR {ar_greedy_ids}\nHF {hf_greedy_ids}"
+
+
+def _check_two_workers_decode(session, image):
+    input_ids = image["input_ids"][0].to(torch.int32)
+    mm_token_type_ids = image["mm_token_type_ids"][0]
+    pixel_values = image["pixel_values"].float()
+    grid = image["image_grid_thw"]
     prompt = session.create_block()
     pl = session.prefill_block(
         prompt, input_ids, mm_token_type_ids=mm_token_type_ids, pixel_values=pixel_values, image_grid_thw=grid,
@@ -175,11 +195,15 @@ def test_ar_image_two_workers_decode():
     assert w1.num_tokens == 8 and w2.num_tokens == 8
 
 
-def test_repeated_block_prefill_equals_fresh_prefill():
+def test_ar_image_two_workers_decode():
+    session, ref, _ = _build_async_engine()
+    _check_two_workers_decode(session, ref["one"])
+
+
+def _check_repeated_block_prefill(session, mc):
     """Prefill after clear must reproduce a fresh prefill
     of the same content bit-for-bit, including a *different* image size (changing
     token count + mRoPE span).  This is the updatable-image-in-context hook."""
-    _, engine, session, ref, mc = _build_async_engine()
     ids_a, pv_a, grid_a, mm_a = _make_synthetic_image_block(mc, 8, 8, seed=1)
     ids_b, pv_b, grid_b, mm_b = _make_synthetic_image_block(mc, 12, 8, seed=2)  # different grid
 
@@ -203,13 +227,17 @@ def test_repeated_block_prefill_equals_fresh_prefill():
     assert torch.allclose(lr, lf, atol=1e-4), f"max|Δ|={ (lr - lf).abs().max().item() }"
 
 
-def test_prefill_batch_with_images_matches_serialized():
+def test_repeated_block_prefill_equals_fresh_prefill():
+    session, _, mc = _build_async_engine()
+    _check_repeated_block_prefill(session, mc)
+
+
+def _check_image_prefill_batch(session, mc):
     """Batched prefill carrying images: the vision tower runs once over the whole
     batch and each request must still land exactly where its own forward would —
     same logits, same token count, same (image-compressed) mRoPE span."""
     from minisgl.shared_cache import PrefillJob
 
-    _, engine, session, ref, mc = _build_async_engine()
     ids_a, pv_a, grid_a, mm_a = _make_synthetic_image_block(mc, 8, 8, seed=1)
     ids_b, pv_b, grid_b, mm_b = _make_synthetic_image_block(mc, 12, 8, seed=2)
     text_ids = torch.tensor([11, 12, 13, 14], dtype=torch.int32)  # text-only request
@@ -253,60 +281,73 @@ def test_prefill_batch_with_images_matches_serialized():
           exact=False, label="two images + text")
 
 
+def test_prefill_batch_with_images_matches_serialized():
+    session, _, mc = _build_async_engine()
+    _check_image_prefill_batch(session, mc)
+
+
+async def _forward_image(llm, image, blocks):
+    return await llm.forward(
+        image["input_ids"][0].to(torch.int32),
+        mm_token_type_ids=image["mm_token_type_ids"][0],
+        pixel_values=image["pixel_values"].float(),
+        image_grid_thw=image["image_grid_thw"],
+        cache_view=blocks,
+        write_to=blocks[-1],
+    )
+
+
+async def _prefill_two_images(llm, image_inputs):
+    assert image_inputs["image_grid_thw"].shape[0] == 2
+    block = await llm.create_block()
+    try:
+        result = await _forward_image(llm, image_inputs, [block])
+        return result.logits
+    finally:
+        await llm.free_block(block)
+
+
 def test_two_image_prefill_matches_hf():
     """A prompt with TWO images prefills to the same next-token as HF (multi-image
     path: get_rope_index over 2 grids + vision tower over 2 images + scatter)."""
-    llm, engine, session, ref, mc = _build_async_engine()
-    ids = ref["two"]["input_ids"][0].to(torch.int32)
-    mm_token_type_ids = ref["two"]["mm_token_type_ids"][0]
-    pv = ref["two"]["pixel_values"].float()
-    grid = ref["two"]["image_grid_thw"]  # [2, 3]
-    assert grid.shape[0] == 2
-    async def _compute_logits():
-        block = await llm.create_block()
-        return await llm.forward(ids, [block], mm_token_type_ids=mm_token_type_ids, pixel_values=pv,
-                                 image_grid_thw=grid, write_to=block)
-    logits = asyncio.run(_compute_logits()).logits.float().cpu()
+    session, ref, _ = _build_async_engine()
+    logits = asyncio.run(_run_async(session, _prefill_two_images, ref["two"])).float().cpu()
     hf = ref["last_logits_two_images"]
     assert torch.equal(logits.argmax(), hf.argmax()), (int(logits.argmax()), int(hf.argmax()))
     assert F.cosine_similarity(logits, hf, dim=0).item() > 0.99
 
 
+async def _contextual_image_prefill(llm, ref):
+    """Compare a follow-up with and without image context, then write the next image two ways."""
+    blocks = await asyncio.gather(*(llm.create_block() for _ in range(4)))
+    block_A, block_B, block_C, block_D = blocks
+    try:
+        first = await _forward_image(llm, ref["one"], [block_A])
+        text = ref["follow_up_1"]["input_ids"][0]
+        conditioned = await llm.forward(text, cache_view=[block_A, block_B], write_to=block_B)
+        assert block_B.num_tokens == len(text)
+
+        blind = await llm.forward(text, cache_view=[block_C], write_to=block_C)
+        assert block_C.num_tokens == len(text)
+
+        image = ref["follow_up_2"]
+        separate = await _forward_image(llm, image, [block_A, block_B, block_D])
+        appended = await _forward_image(llm, image, [block_A, block_B])
+        assert block_B.num_tokens == len(text) + len(image["input_ids"][0])
+        return first.logits, conditioned.logits, blind.logits, separate.logits, appended.logits
+    finally:
+        for block in blocks:
+            await llm.free_block(block)
+
+
 def test_contextual_image_prefill_matches_hf():
-    """Encode several conversation turns in consecutive blocks and via append, check against incremental HF forward"""
-    llm, engine, session, ref, mc = _build_async_engine()
-    async def _compute_logits():
-        # stage 0: encode the common prompt; it is not tested directly, but it affects all subsequent checkpoints
-        block_A, block_B, block_C, block_D = await asyncio.gather(*(llm.create_block() for _ in range(4)))
-        await llm.forward(ref["one"]["input_ids"][0].to(torch.int32), mm_token_type_ids=ref["one"]["mm_token_type_ids"][0],
-                          pixel_values=ref["one"]["pixel_values"].float(), image_grid_thw=ref["one"]["image_grid_thw"],
-                          cache_view=[block_A], write_to=block_A, return_logits=False);
-
-        ckpt_1 = await llm.forward(  # stage 1: non-image conditioned on image
-            ref['follow_up_1']['input_ids'][0], cache_view=[block_A, block_B], write_to=block_B, return_logits=True)
-        assert block_B.num_tokens == len(ref['follow_up_1']['input_ids'][0])
-
-        ckpt_1_control = await llm.forward(  # stage 1 control group: without condition, should NOT be close enough
-            ref['follow_up_1']['input_ids'][0], cache_view=[block_C], write_to=block_C, return_logits=True)
-        assert block_C.num_tokens == len(ref['follow_up_1']['input_ids'][0])
-
-        ckpt_2_separate = await llm.forward(  # stage 2: image conditioned on stage 1, write to new block
-            ref['follow_up_2']['input_ids'][0], mm_token_type_ids=ref["follow_up_2"]["mm_token_type_ids"][0],
-            pixel_values=ref["follow_up_2"]["pixel_values"].float(), image_grid_thw=ref["follow_up_2"]["image_grid_thw"],
-            cache_view=[block_A, block_B, block_D], write_to=block_D, return_logits=True)
-
-        ckpt_2_appended = await llm.forward(  # stage 2 alternative method: append new KVs to block B
-            ref['follow_up_2']['input_ids'][0], mm_token_type_ids=ref["follow_up_2"]["mm_token_type_ids"][0],
-            pixel_values=ref["follow_up_2"]["pixel_values"].float(), image_grid_thw=ref["follow_up_2"]["image_grid_thw"],
-            cache_view=[block_A, block_B], write_to=block_B, return_logits=True)
-        assert block_B.num_tokens == len(ref['follow_up_1']['input_ids'][0]) + len(ref['follow_up_2']['input_ids'][0])
-        return [ckpt.logits.float().cpu() for ckpt in (ckpt_1, ckpt_1_control, ckpt_2_separate, ckpt_2_appended)]
-
-    ckpt_1_logits, ckpt_1_control_logits, ckpt_2_separate_logits, ckpt_2_appended_logits = asyncio.run(_compute_logits())
-    assert F.cosine_similarity(ckpt_1_logits, ref["last_logits_ckpt_1"], dim=0).item() > 0.99
-    assert F.cosine_similarity(ckpt_1_control_logits, ref["last_logits_ckpt_1"], dim=0).item() < 0.99
-    assert F.cosine_similarity(ckpt_2_separate_logits, ref["ckpt_2_last_logits"], dim=0).item() > 0.99
-    assert F.cosine_similarity(ckpt_2_appended_logits, ref["ckpt_2_last_logits"], dim=0).item() > 0.99
+    """Check each conversation turn against incremental HF forward."""
+    session, ref, _ = _build_async_engine()
+    _, conditioned, blind, separate, appended = asyncio.run(_run_async(session, _contextual_image_prefill, ref))
+    assert F.cosine_similarity(conditioned.float().cpu(), ref["last_logits_ckpt_1"], dim=0).item() > 0.99
+    assert F.cosine_similarity(blind.float().cpu(), ref["last_logits_ckpt_1"], dim=0).item() < 0.99
+    assert F.cosine_similarity(separate.float().cpu(), ref["ckpt_2_last_logits"], dim=0).item() > 0.99
+    assert F.cosine_similarity(appended.float().cpu(), ref["ckpt_2_last_logits"], dim=0).item() > 0.99
 
 
 if __name__ == "__main__":

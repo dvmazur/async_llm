@@ -13,8 +13,9 @@ from minisgl.distributed.partition import (
     select_tp_size,
     validate_model_partition,
 )
-from minisgl.kvcache import GDNStatePool, create_kvcache_pool
-from minisgl.models.config import ModelConfig
+from minisgl.kvcache import GDNStatePool
+from minisgl.models.config import MSglQwen3_5Config
+from minisgl.models.qwen3_5 import Qwen3_5ForCausalLM
 from minisgl.models.qwen3_5_attn import Qwen3_5Attention
 from minisgl.models.qwen3_5_delta import Qwen3_5GatedDeltaNet
 from minisgl.models.utils import GatedMLP
@@ -46,7 +47,7 @@ def _config(*, large=False):
             linear_value_head_dim=128,
             intermediate_size=17408,
         )
-    return ModelConfig.from_hf(
+    return MSglQwen3_5Config.from_hf(
         Qwen3_5Config(
             text_config=dict(
                 **dims,
@@ -184,7 +185,8 @@ def test_real_27b_fp8_shapes_and_caches_for_every_rank(monkeypatch, size):
             modules = _modules(config)
             _load(modules, checkpoint, config, rank, size)
             attention, delta, mlp = modules.values()
-            kv = create_kvcache_pool(config, 3, 1, torch.float32, torch.device("meta"))
+            layout = Qwen3_5ForCausalLM.kv_cache_layout(config, 1, torch.float32, size)
+            kv = layout.allocate(3, torch.device("meta"))
             pool = GDNStatePool(config, 2, torch.device("meta"), torch.float32)
             assert kv.k_cache(0).shape[-2] == attention.num_kv_heads
             assert pool.conv_state.shape[-2] == delta.conv_dim
@@ -472,4 +474,5 @@ def test_page_capacity_uses_local_memory_and_global_min(monkeypatch):
         num_page_override=None,
         memory_ratio=0.9,
     )
-    assert engine_impl.Engine._determine_num_pages(engine, 10000, options) == 17
+    layout = Qwen3_5ForCausalLM.kv_cache_layout(config, options.page_size, engine.dtype, options.tp_info.size)
+    assert engine_impl.Engine._determine_num_pages(engine, 10000, options, layout.bytes_per_page) == 17

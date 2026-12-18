@@ -64,14 +64,14 @@ def test_gdn_output_projection_reduces_partial_results():
 
 def test_hybrid_module_shapes_are_local(monkeypatch):
     import minisgl.distributed.info as info
-    from minisgl.models.config import ModelConfig
+    from minisgl.models.config import MSglQwen3_5Config
     from minisgl.models.qwen3_5_attn import Qwen3_5Attention
     from minisgl.models.qwen3_5_delta import Qwen3_5GatedDeltaNet
 
     # Use the public 27B dimensions without downloading any checkpoint.
     from transformers import Qwen3_5Config
 
-    c = ModelConfig.from_hf(
+    c = MSglQwen3_5Config.from_hf(
         Qwen3_5Config(
             text_config={
                 "hidden_size": 5120,

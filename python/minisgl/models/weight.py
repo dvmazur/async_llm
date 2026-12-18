@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import glob
 import re
+from collections.abc import Mapping
 from typing import Dict, Iterator, Tuple
 
 import safetensors
@@ -136,7 +137,7 @@ def load_weight(model_path: str, device: torch.device, *,
     if quant_config and quantization is None:
         raise ValueError("Quantized checkpoint requires explicit quantization='fp8'")
     if quantization == "fp8":
-        if (not isinstance(quant_config, dict)
+        if (not isinstance(quant_config, Mapping)
                 or quant_config.get("quant_method") != "fp8"
                 or quant_config.get("fmt", "e4m3") != "e4m3"
                 or quant_config.get("activation_scheme") != "dynamic"

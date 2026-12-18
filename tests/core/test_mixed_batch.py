@@ -412,9 +412,9 @@ GDN_SLOTS = 8
 
 
 def _hybrid_config():
-    from minisgl.models.config import ModelConfig, RotaryConfig
+    from minisgl.models.config import MSglQwen3_5Config, RotaryConfig
 
-    return ModelConfig(
+    return MSglQwen3_5Config(
         num_layers=1,
         num_qo_heads=4,
         num_kv_heads=2,
@@ -649,10 +649,10 @@ class TestMixedEquivalence:
 def _subprocess_main(mode: str) -> None:
     """Entry point for ``_run_mode``; not collected by pytest."""
     from minisgl.llm import LLM
-    from minisgl.models.config import ModelConfig
-    from transformers import AutoConfig
+    # _run_mode executes this file directly, with tests/core on sys.path.
+    from e2e_model import engine_kwargs, model_config
 
-    hybrid = ModelConfig.from_hf(AutoConfig.from_pretrained(E2E_MODEL_PATH)).is_hybrid
+    hybrid = model_config(E2E_MODEL_PATH).is_hybrid
 
     class CountingLLM(LLM):
         mixed_batches = 0
@@ -686,10 +686,9 @@ def _subprocess_main(mode: str) -> None:
         cache_type="naive" if hybrid else "radix",
         max_extend_tokens=E2E_EXTEND_BUDGET,
         max_running_req=8,
-        cuda_graph_bs=[2, 4, 8],
-        cuda_graph_max_bs=8,
         memory_ratio=0.3,
         max_seq_len_override=1024,
+        **engine_kwargs(E2E_MODEL_PATH, cuda_graph_bs=[2, 4, 8], cuda_graph_max_bs=8),
     )
     sampling_params = SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=E2E_MAX_TOKENS)
     if mode == "batched":

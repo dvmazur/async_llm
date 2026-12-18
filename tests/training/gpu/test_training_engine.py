@@ -682,7 +682,11 @@ def engine_runner(tmp_path_factory):
     directory = tmp_path_factory.mktemp("engine_replay")
     repository = Path(__file__).resolve().parents[3]
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
-    env["PYTHONPATH"] = str(repository / "python") + os.pathsep + env.get("PYTHONPATH", "")
+    # Pass pytest's import paths to the child processes explicitly. The recorder
+    # imports minisgl from python/ and minisgl_examples.training.stress from scripts/.
+    env["PYTHONPATH"] = os.pathsep.join(
+        (str(repository / "python"), str(repository / "scripts"), env.get("PYTHONPATH", ""))
+    )
 
     def run(mode, name, *extra):
         command = [

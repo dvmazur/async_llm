@@ -262,6 +262,11 @@ class TestApplyRopeCorrection:
 # End-to-end tests — require GPU + model
 # =============================================================================
 
+if __package__:
+    from .e2e_model import build_engine, encode as _encode, get_tokenizer
+else:  # Standalone demo via python tests/core/test_shared_cache.py
+    from e2e_model import build_engine, encode as _encode, get_tokenizer
+
 E2E_MODEL_PATH = os.environ.get("MINISGL_E2E_MODEL", "")
 
 requires_e2e = pytest.mark.skipif(
@@ -270,44 +275,12 @@ requires_e2e = pytest.mark.skipif(
 )
 
 
-def _build_engine(model_path: str):
-    """Lazy import — importing Engine eagerly pulls in CUDA-only deps."""
-    from minisgl.distributed import DistributedInfo
-    from minisgl.engine import Engine, EngineConfig
-
-    # Init torch.distributed with a TCP store if not already initialised
-    if not torch.distributed.is_initialized():
-        # Engine.__init__ will call init_process_group itself; nothing to do
-        pass
-
-    config = EngineConfig(
-        model_path=model_path,
-        tp_info=DistributedInfo(rank=0, size=1),
-        dtype=torch.bfloat16,
-        max_running_req=8,
-        cuda_graph_bs=[2, 4],
-        cuda_graph_max_bs=4,
-        page_size=int(os.environ.get("MINISGL_TEST_PAGE_SIZE", "1")),
-        memory_ratio=0.7,
-        max_seq_len_override=2048,
-    )
-    return Engine(config)
-
-
-def _encode(text: str, model_path: str) -> torch.Tensor:
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(model_path)
-    ids = tok.encode(text, return_tensors="pt").view(-1).to(torch.int32)
-    return ids
-
-
 @pytest.fixture(scope="module")
 def engine_and_session():
     """Shared fixture for all e2e tests."""
     if not E2E_MODEL_PATH or not torch.cuda.is_available():
         pytest.skip("e2e tests disabled")
-    engine = _build_engine(E2E_MODEL_PATH)
+    engine = build_engine(E2E_MODEL_PATH)
     session = SharedCacheSession(engine)
     yield engine, session
     engine.shutdown()
@@ -378,9 +351,7 @@ class TestSharedCacheE2E:
         # Tokens should not all collapse to the same id (that would indicate bad attention)
         assert len(set(generated)) > 3, f"Suspicious generation: {generated}"
 
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(E2E_MODEL_PATH)
+        tok = get_tokenizer(E2E_MODEL_PATH)
         text = tok.decode(generated)
         print(f"\n[multi-step decode] Prompt continuation: ...{text!r}")
 
@@ -587,10 +558,8 @@ def _run_standalone_demo():
         print("Demo requires CUDA.")
         return
 
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(E2E_MODEL_PATH)
-    engine = _build_engine(E2E_MODEL_PATH)
+    tok = get_tokenizer(E2E_MODEL_PATH)
+    engine = build_engine(E2E_MODEL_PATH)
     session = SharedCacheSession(engine)
 
     prompt_text = "The three largest planets in our solar system are"

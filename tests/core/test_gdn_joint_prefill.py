@@ -52,14 +52,16 @@ def test_joint_state_pack_and_store_are_exact(dk, dv, state_dtype):
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize('dk,dv', [(64, 32), (128, 128)])
 @pytest.mark.parametrize('state_dtype', [torch.float32, torch.bfloat16])
+# Include a 64-row buffer for better coverage of short prefill batches during CUDA graph replay.
+@pytest.mark.parametrize('rows', [64, 256])
 @torch.inference_mode()
-def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk, dv, state_dtype, monkeypatch):
+def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk, dv, state_dtype, rows, monkeypatch):
     fla = pytest.importorskip('fla.ops.gated_delta_rule')
     from minisgl.models.qwen3_5_delta import _chunk_gated_delta_rule
     import minisgl.shared_cache.gdn_prefill as module
 
     torch.manual_seed(808)
-    rows, workers, heads = 256, 3, 2
+    workers, heads = 3, 2
     ar = SharedCacheGDN(num_heads=heads, head_k_dim=dk, head_v_dim=dv,
                         conv_dim=heads*(2*dk+dv), conv_kernel=4, device=torch.device('cuda'), state_dtype=state_dtype)
     buf = GDNPrefillBuffers(ar, 1, workers, 2, dtype, rows)
@@ -92,7 +94,7 @@ def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk
         buf.store_conv(0, conv)
         return out
 
-    buf.prepare([[common, target] for target in targets], targets, [64, 64, 64])
+    buf.prepare([[common, target] for target in targets], targets, [rows//4]*3)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -101,12 +103,14 @@ def test_one_joint_fla_pass_replays_ragged_lengths_and_new_allocations(dtype, dk
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = body()
+    # Both capacities must capture the same single FLA path with the original options.
     assert calls == [(dtype, dv+dk+dv, state_dtype,
                       {'output_final_state': True, 'skip_empty_states': True})]*2
     buf.publish(False)
     scratch_ptrs = (buf.joint_initial.data_ptr(), buf.joint_values.data_ptr())
 
-    for lengths in ([63, 65], [1], [7, 5, 9], [138, 91], []):
+    layouts = ([31, 33], [1], [7, 5, 9], [64], []) if rows == 64 else ([63, 65], [1], [7, 5, 9], [138, 91], [])
+    for lengths in layouts:
         active = targets[:len(lengths)]
         buf.chunk_indices.fill_(2**30)
         buf.prepare([[common, t] for t in active], active, lengths)

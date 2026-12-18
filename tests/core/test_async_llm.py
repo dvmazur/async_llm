@@ -32,6 +32,7 @@ from minisgl.llm import AsyncLLM, CausalLMOutput
 from minisgl.scheduler import AsyncCacheEngine
 from minisgl.shared_cache import AsyncContext, SharedCacheSession, WorkerGroup
 
+from tests.core.e2e_model import build_engine, encode
 from tests.core.test_async_cache_engine import CPU, VOCAB, StubSession
 
 # =============================================================================
@@ -43,6 +44,42 @@ def _make_llm():
     session = StubSession()
     engine = AsyncCacheEngine(session=session, sampler=Sampler(CPU, VOCAB))
     return AsyncLLM(async_engine=engine), session
+
+
+@pytest.mark.parametrize("family", ["qwen4_moe", "qwen4_exp", "qwen3_5"])
+def test_processor_trust_follows_checkpoint_family(monkeypatch, tmp_path, family):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from minisgl.utils import hf
+
+    path = str(tmp_path / "renamed-checkpoint")
+    processor = Mock()
+    load = Mock(return_value=processor)
+    monkeypatch.setattr(hf, "_load_hf_config", lambda _: SimpleNamespace(model_type=family))
+    monkeypatch.setattr(hf.AutoProcessor, "from_pretrained", load)
+    model_config = SimpleNamespace(is_multimodal=True)
+    engine = SimpleNamespace(config=SimpleNamespace(model_config=model_config))
+    llm = AsyncLLM(path, engine=engine, async_engine=SimpleNamespace(session=SimpleNamespace(engine=engine)))
+    assert llm.processor is processor and llm.tokenizer is processor.tokenizer
+    kwargs = {"trust_remote_code": True} if family == "qwen4_moe" else {}
+    load.assert_called_once_with(path, **kwargs)
+
+
+@pytest.mark.parametrize("family", ["qwen4_moe", "qwen4_exp", "qwen3_5"])
+def test_tokenizer_trust_only_for_local_qwen4_moe(monkeypatch, tmp_path, family):
+    from unittest.mock import Mock
+    from minisgl.utils import hf
+
+    (tmp_path / "config.json").write_text('{"model_type": "' + family + '"}')
+    load = Mock()
+    monkeypatch.setattr(hf.AutoTokenizer, "from_pretrained", load)
+    path = str(tmp_path)
+    assert hf.load_tokenizer(path) is load.return_value
+    kwargs = {"trust_remote_code": True, "local_files_only": True} if family == "qwen4_moe" else {}
+    load.assert_called_once_with(path, **kwargs)
+
+    hf.load_tokenizer("org/checkpoint")
+    load.assert_called_with("org/checkpoint")
 
 
 def test_public_imports():
@@ -419,29 +456,13 @@ requires_e2e = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def real_engine():
-    from minisgl.distributed import DistributedInfo
-    from minisgl.engine import Engine, EngineConfig
-
-    config = EngineConfig(
-        model_path=E2E_MODEL_PATH,
-        tp_info=DistributedInfo(rank=0, size=1),
-        dtype=torch.bfloat16,
-        max_running_req=8,
-        attention_backend=os.environ.get("MINISGL_TEST_ATTENTION_BACKEND", "auto"),
-        cuda_graph_bs=[2, 4],
-        cuda_graph_max_bs=4,
-        page_size=int(os.environ.get("MINISGL_TEST_PAGE_SIZE", "1")),
-        memory_ratio=0.7,
-        max_seq_len_override=2048,
+    return build_engine(
+        E2E_MODEL_PATH, attention_backend=os.environ.get("MINISGL_TEST_ATTENTION_BACKEND", "auto")
     )
-    return Engine(config)
 
 
 def _encode(text: str) -> torch.Tensor:
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(E2E_MODEL_PATH)
-    return tok.encode(text, return_tensors="pt").view(-1).to(torch.int32)
+    return encode(text, E2E_MODEL_PATH)
 
 
 @requires_e2e

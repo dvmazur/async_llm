@@ -51,16 +51,16 @@ def install_sglang_observer():
 
 
 def fixtures(args):
+    from minisgl.utils.hf import load_processor, load_tokenizer
+
     if args.fixture_set == 'chains':
-        from transformers import AutoTokenizer
         from .chains import fixtures as chain_fixtures
-        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        tokenizer = load_tokenizer(args.model)
         save_json(args.output/'fixtures.json', dict(model=args.model, cases=chain_fixtures(tokenizer, args.tokens)))
         return
     import numpy as np
     from PIL import Image
-    from transformers import AutoProcessor
-    processor=AutoProcessor.from_pretrained(args.model)
+    processor = load_processor(args.model)
     tokenizer=processor.tokenizer
     cases=[]
     questions=[
@@ -122,10 +122,12 @@ def mini(args,cases):
     from minisgl.shared_cache import SharedCacheSession,WorkerGroup
     from transformers import GenerationConfig
     assert Path(sys.modules[Engine.__module__].__file__).resolve().is_relative_to(repo)
-    extra={'quantization':args.quantization} if args.quantization else {}
+    from tests.core.e2e_model import engine_kwargs
+    extra = engine_kwargs(args.model, quantization=args.quantization,
+                          num_page_override=8192, attention_backend="fi")
     engine=Engine(EngineConfig(model_path=args.model,tp_info=DistributedInfo(0,1),
-        dtype=torch.bfloat16,max_running_req=8,num_page_override=8192,
-        max_seq_len_override=2048,attention_backend='fi',use_pynccl=False,
+        dtype=torch.bfloat16,max_running_req=8,
+        max_seq_len_override=2048,use_pynccl=False,
         distributed_addr=f'tcp://127.0.0.1:{args.port}',
         generation_config=GenerationConfig(do_sample=False,temperature=None,top_k=None,top_p=None),**extra))
     import minisgl.models.qwen3_5_delta as gdn
@@ -253,14 +255,15 @@ def main(args=None):
     if args.bf16_control:
         assert args.engine == 'fixtures' and args.fixture_set == 'chains'
     if args.bf16_control or args.require_moe:
-        from transformers import AutoConfig
-        config = AutoConfig.from_pretrained(args.model)
+        from transformers import PretrainedConfig
+        config, _ = PretrainedConfig.get_config_dict(args.model)
+        quantization = config.get("quantization_config") or {}
         if args.bf16_control:
-            assert not getattr(config, 'quantization_config', None), 'BF16 control requires an unquantized checkpoint'
+            assert not quantization, 'BF16 control requires an unquantized checkpoint'
         if args.require_moe:
-            assert (getattr(config, 'quantization_config', None) or {}).get('quant_method') == 'fp8', '--require-moe requires an FP8 checkpoint'
-            text_config = getattr(config, 'text_config', config)
-            experts = getattr(text_config, 'num_experts', 0) or getattr(text_config, 'num_local_experts', 0)
+            assert quantization.get('quant_method') == 'fp8', '--require-moe requires an FP8 checkpoint'
+            text_config = config.get("text_config") or config
+            experts = text_config.get("num_experts") or text_config.get("num_local_experts", 0)
             assert experts > 0, '--require-moe requires a MoE checkpoint, not the dense control'
     if args.disable_fla:assert args.engine=='mini'
     if args.mini_scheduling!='shared-cache':assert args.engine=='mini'
@@ -291,7 +294,8 @@ def main(args=None):
             mini_chains(args, cases)
         else:
             from .serving import mini_serving
-            mini_serving(args,cases)
+            from tests.core.e2e_model import engine_kwargs
+            mini_serving(args, cases, page_size=engine_kwargs(args.model).get("page_size", 1))
     elif args.engine=='sglang':sglang_run(args,cases)
     else:transformers_run(args,cases)
     assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest()==sha for path,sha in hashes.items())
