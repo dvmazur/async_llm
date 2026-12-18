@@ -24,7 +24,7 @@ from transformers import (
 )
 
 from minisgl_examples.training.loss import evaluate
-from minisgl_examples.training.sft import mine
+from minisgl_examples.training.sft import _report_gdn_tape, mine
 from minisgl_examples.training.trainer_hf import (
     TraceDataCollator,
     TraceDataset,
@@ -42,6 +42,8 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         "gdn_read_mode": args.gdn_read_mode,
         "gdn_cache_reused": args.gdn_cache_reused,
         "gdn_read_backend": args.gdn_read_backend,
+        "gdn_tape_dtype": getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype),
+        "gdn_precision": getattr(args, "gdn_precision", Trace.gdn_precision),
     }
     _validate_replay_options(
         options["query_chunk_size"],
@@ -49,6 +51,8 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         options["gdn_read_mode"],
         options["gdn_read_backend"],
         options["attention_backend"],
+        options["gdn_tape_dtype"],
+        options["gdn_precision"],
     )
     return options
 
@@ -132,6 +136,7 @@ def _assert_reload_exact(expected: dict[str, Any], actual: dict[str, Any]) -> No
 
 def train(args: argparse.Namespace) -> None:
     trace_options = _trace_options(args)
+    _report_gdn_tape(trace_options["gdn_tape_dtype"], trace_options["gdn_precision"])
     data = json.loads(args.data.read_text())
     raw_examples = data["examples"]
     dataset = TraceDataset(raw_examples, trace_options=trace_options)
@@ -351,6 +356,21 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gdn-read-backend", choices=("torch", "triton"), default=Trace.gdn_read_backend
     )
+    parser.add_argument(
+        "--gdn-tape-dtype",
+        choices=("auto", "float32", "float16", "bfloat16"),
+        default=Trace.gdn_tape_dtype,
+        help="Dtype of GDN core tensors saved for backward: auto follows --gdn-precision "
+        "(float32 for default, float16 for tf32 and mixed, bfloat16 for bf16); explicit float16 "
+        "and bfloat16 need the Triton backend",
+    )
+    parser.add_argument(
+        "--gdn-precision",
+        choices=("default", "tf32", "bf16", "mixed"),
+        default=Trace.gdn_precision,
+        help="GDN core dot precision: default (FP32-accurate), single-pass tf32 or bf16, or mixed "
+        "(default forward, tf32 backward); all but default need the Triton backend",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -395,6 +415,10 @@ def main(argv: list[str] | None = None) -> None:
         args.lora_rank <= 0 or args.lora_alpha <= 0 or not 0 <= args.lora_dropout < 1
     ):
         parser.error("LoRA rank/alpha must be positive and dropout must be in [0, 1)")
+    if args.gdn_tape_dtype in {"float16", "bfloat16"} and args.gdn_read_backend != "triton":
+        parser.error("--gdn-tape-dtype float16 or bfloat16 needs --gdn-read-backend triton")
+    if args.gdn_precision != "default" and args.gdn_read_backend != "triton":
+        parser.error("--gdn-precision other than default needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     train(args)
 
