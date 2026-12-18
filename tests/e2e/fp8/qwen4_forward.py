@@ -1,10 +1,11 @@
-"""Short TP1 text parity panel. Run each worker in a separate process on one GPU."""
+"""Short text parity panel. The Mini worker also supports torchrun for TP."""
+
 import argparse
 import asyncio
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch
 
@@ -23,7 +24,10 @@ def short_cases(tokenizer):
         "addition": (encode('Hello, what is "2+2"?'), encode("2+2=")),
         "subtraction": (encode("What is 4 minus 3?"), encode("1.\n")),
         "sum": (encode("Calculate the sum of 17 and 28."), encode(" The answer is 45")),
-        "product": (encode("Calculate the product of 17 and 28."), encode(" The answer is 476")[:6]),
+        "product": (
+            encode("Calculate the product of 17 and 28."),
+            encode(" The answer is 476")[:6],
+        ),
     }
     assert all(len(prompt) > 5 for prompt, _ in cases.values())
     assert [len(teacher) for _, teacher in cases.values()] == [4, 3, 6, 6]
@@ -41,11 +45,22 @@ def trust_checkpoint_processor(model):
 
 def run_sglang(model, output, cases):
     import sglang
+
     with capture_directory() as capture:
-        engine = sglang.Engine(model_path=model, tp_size=1, dtype="bfloat16",
-                               context_length=256, chunked_prefill_size=256, max_running_requests=2,
-                               max_total_tokens=512, max_mamba_cache_size=8, mem_fraction_static=.96,
-                               disable_cuda_graph=True, random_seed=0, **sglang_kwargs(model))
+        engine = sglang.Engine(
+            model_path=model,
+            tp_size=1,
+            dtype="bfloat16",
+            context_length=256,
+            chunked_prefill_size=256,
+            max_running_requests=2,
+            max_total_tokens=512,
+            max_mamba_cache_size=8,
+            mem_fraction_static=0.96,
+            disable_cuda_graph=True,
+            random_seed=0,
+            **sglang_kwargs(model),
+        )
         try:
             for i, (prompt, teacher) in cases.items():
                 engine.flush_cache()
@@ -59,20 +74,39 @@ def run_mini(model, output, cases):
     from minisgl.engine import Engine, EngineConfig
     from minisgl.shared_cache import SharedCacheSession, WorkerGroup
 
-    engine = Engine(EngineConfig(model_path=model, tp_info=DistributedInfo(0, 1),
-                                 dtype=torch.bfloat16, quantization="fp8", attention_backend="fi",
-                                 page_size=16, num_page_override=16, max_seq_len_override=128,
-                                 max_running_req=2, cuda_graph_max_bs=0, use_pynccl=False))
+    tp_info = DistributedInfo(int(os.getenv("RANK", "0")), int(os.getenv("WORLD_SIZE", "1")))
+    engine = Engine(
+        EngineConfig(
+            model_path=model,
+            tp_info=tp_info,
+            dtype=torch.bfloat16,
+            quantization="fp8",
+            attention_backend="fi",
+            page_size=16,
+            num_page_override=16,
+            max_seq_len_override=128,
+            max_running_req=2,
+            cuda_graph_max_bs=0,
+            use_pynccl=False,
+            distributed_addr="env://" if tp_info.size > 1 else "tcp://127.0.0.1:2333",
+        )
+    )
     try:
         from minisgl.models import qwen3_5_delta as delta
 
-        gdn = {"prefill": "torch" if delta._fla_chunk is None else "fla",
-               "decode": "torch" if delta._fla_recurrent is None else "fla"}
-        (output / "mini-gdn.json").write_text(json.dumps(gdn))
+        gdn = {
+            "prefill": "torch" if delta._fla_chunk is None else "fla",
+            "decode": "torch" if delta._fla_recurrent is None else "fla",
+        }
+        if tp_info.is_primary():
+            (output / "mini-gdn.json").write_text(json.dumps(gdn))
         session = SharedCacheSession(engine)
         native = engine.model.model
-        tables = [layer.ple.ple_embedding.ngram_embedding.weight for layer in native.layers.op_list
-                  if layer.ple is not None]
+        tables = [
+            layer.ple.ple_embedding.ngram_embedding.weight
+            for layer in native.layers.op_list
+            if layer.ple is not None
+        ]
         assert len(tables) == 1 and tables[0].device.type == "cpu"
         assert tables[0].dtype == torch.float8_e4m3fn
         experts = native.layers.op_list[0].mlp.state_dict()
@@ -94,7 +128,8 @@ def run_mini(model, output, cases):
                 for token in teacher[:-1]:
                     logits = session.decode_step(group, torch.tensor([token], dtype=torch.int32))
                     values.append(logits[0].float().cpu())
-                torch.save(torch.stack(values), output / f"mini-{layout}-{i}.pt")
+                if tp_info.is_primary():
+                    torch.save(torch.stack(values), output / f"mini-{layout}-{i}.pt")
                 session.free_block(tail)
                 session.free_block(prefix)
         asyncio.run(run_branched(engine, output, cases))
@@ -112,16 +147,19 @@ async def run_branched(engine, output, cases):
     try:
         await llm.forward(pair[0][0][:2], write_to=prefix)
         views = [[prefix, left], [prefix, right]]
-        first = await asyncio.gather(*(llm.forward(prompt[2:], view) for (prompt, _), view
-                                       in zip(pair, views, strict=True)))
+        first = await asyncio.gather(
+            *(llm.forward(prompt[2:], view) for (prompt, _), view in zip(pair, views, strict=True))
+        )
         values = [[row.logits.flatten().float().cpu()] for row in first]
         for tokens in zip(*(teacher[:-1] for _, teacher in pair), strict=True):
-            batch = await asyncio.gather(*(llm.forward([token], view)
-                                          for token, view in zip(tokens, views, strict=True)))
+            batch = await asyncio.gather(
+                *(llm.forward([token], view) for token, view in zip(tokens, views, strict=True))
+            )
             for history, row in zip(values, batch, strict=True):
                 history.append(row.logits.flatten().float().cpu())
-        for i, rows in zip(BRANCHES, values, strict=True):
-            torch.save(torch.stack(rows), output / f"mini-branched-{i}.pt")
+        if engine.config.tp_info.is_primary():
+            for i, rows in zip(BRANCHES, values, strict=True):
+                torch.save(torch.stack(rows), output / f"mini-branched-{i}.pt")
     finally:
         for block in (left, right, prefix):
             await llm.free_block(block)
@@ -140,6 +178,7 @@ if __name__ == "__main__":
     cases = json.loads((args.output / "short-fixtures.json").read_text())
     if args.engine == "transformers":
         from .qwen4_reference import run_transformers
+
         run_transformers(args.model, args.output, cases)
     else:
         {"mini": run_mini, "sglang": run_sglang}[args.engine](args.model, args.output, cases)

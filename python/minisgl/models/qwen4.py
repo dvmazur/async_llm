@@ -1,10 +1,10 @@
-"""Eager TP=1 inference for Qwen4 MoE and Flash-Next FP8 checkpoints."""
+"""Eager inference for Qwen4 MoE and Flash-Next FP8 checkpoints."""
 
 from functools import partial
 
 import torch
+
 from minisgl.core import get_global_ctx
-from minisgl.distributed import get_tp_info
 from minisgl.kvcache.mha_pool import KVCacheLayout
 from minisgl.kvcache.qsa_pool import QSAPool
 from minisgl.layers import BaseOP, OPList, VocabParallelEmbedding
@@ -32,7 +32,9 @@ class Qwen4DecoderLayer(BaseOP):
         else:
             self.self_attn = Qwen4Attention(config, kv_idx)
         self.mlp = Qwen4SparseMoeBlock(config)
-        self.ple = Qwen4PLELayer(config, layer_idx) if layer_idx + 1 in config.ple_layer_ids else None
+        self.ple = (
+            Qwen4PLELayer(config, layer_idx) if layer_idx + 1 in config.ple_layer_ids else None
+        )
         self.attn_hyper_connection = Qwen4GatedResidual(config)
         self.mlp_hyper_connection = Qwen4GatedResidual(config)
 
@@ -40,7 +42,9 @@ class Qwen4DecoderLayer(BaseOP):
         if self.ple is not None:
             hidden_states = hidden_states + self.ple.forward(hidden_states, ple_views)
 
-        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection.forward(hidden_states)
+        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection.forward(
+            hidden_states
+        )
         if self._is_linear:
             hidden_states = self.linear_attn.forward(hidden_states)
         else:
@@ -48,7 +52,9 @@ class Qwen4DecoderLayer(BaseOP):
         injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
         hidden_states = hyper_input + injection.flatten(-2)
 
-        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection.forward(hidden_states)
+        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection.forward(
+            hidden_states
+        )
         hidden_states = self.mlp.forward(hidden_states)
         injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
         return hyper_input + injection.flatten(-2)
@@ -60,8 +66,8 @@ class Qwen4Model(BaseOP):
     shared_attention_type = SharedQSAPlanning
 
     def __init__(self, config: Qwen4Config):
-        if get_tp_info().size != 1 or config.quant_method != "fp8":
-            raise ValueError("Qwen4 requires TP=1 and an FP8 checkpoint")
+        if config.quant_method != "fp8":
+            raise ValueError("Qwen4 requires an FP8 checkpoint")
         self.config = config
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         if config.is_multimodal:
@@ -76,7 +82,9 @@ class Qwen4Model(BaseOP):
                 linear_idx += 1
             else:
                 kv_idx += 1
-        self.ple_history_len = max((layer.ple.history_len for layer in layers if layer.ple is not None), default=0)
+        self.ple_history_len = max(
+            (layer.ple.history_len for layer in layers if layer.ple is not None), default=0
+        )
         self.layers = OPList(layers)
         self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False)
 
@@ -97,7 +105,13 @@ class Qwen4Model(BaseOP):
                 batch, ctx.page_table, write_slots, write_positions, ratio, self.ple_history_len
             )
         return build_shared_views(
-            batch, shared.cache_structure, shared.write_to, write_slots, write_positions, ratio, self.ple_history_len
+            batch,
+            shared.cache_structure,
+            shared.write_to,
+            write_slots,
+            write_positions,
+            ratio,
+            self.ple_history_len,
         )
 
     def forward(self, input_ids, *, pixel_values=None, image_grid_thw=None, mm_token_type_ids=None):
@@ -119,8 +133,11 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     ) -> KVCacheLayout:
         layout = super().kv_cache_layout(config, page_size, dtype, tp_size)
         extra = QSAPool.slot_layout(
-            config.num_kv_layers, config.indexer_head_dim, config.ple_layer_ids,
-            config.hc_count * config.hidden_size, dtype,
+            config.num_kv_layers,
+            config.indexer_head_dim,
+            config.ple_layer_ids,
+            config.hc_count * config.hidden_size,
+            dtype,
         )
         indexers = tuple(
             layer.self_attn.indexer for layer in self.model.layers.op_list if not layer._is_linear

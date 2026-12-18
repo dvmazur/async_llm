@@ -1,10 +1,15 @@
-"""Qwen4 top-k routing and grouped FP8 experts for TP=1."""
+"""Qwen4 top-k routing and grouped FP8 experts."""
+
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
+from transformers.integrations.finegrained_fp8 import FP8Experts, fp8_grouped_mm_experts_forward
+
+from minisgl.distributed import DistributedCommunicator, get_tp_info
 from minisgl.layers import BaseOP, LinearReplicated
 from minisgl.layers.base import _concat_prefix
-from transformers.integrations.finegrained_fp8 import FP8Experts, fp8_grouped_mm_experts_forward
+from minisgl.utils import div_even
 
 from .qwen4_config import Qwen4Config
 from .utils import GatedMLP
@@ -35,15 +40,26 @@ class Qwen4SparseMoeBlock(BaseOP):
         if config.hidden_act != "silu":
             raise ValueError(f"Qwen4 FP8 experts require SiLU, got {config.hidden_act}")
         block = config.weight_block_size
-        self.experts = FP8Experts(config, block_size=(block, block))
-        self.shared_expert = GatedMLP(config, intermediate_size=config.shared_expert_intermediate_size)
+        self.tp_size = get_tp_info().size
+        self._comm = DistributedCommunicator()
+        experts_config = config
+        if self.tp_size > 1:
+            experts_config = replace(
+                config, moe_intermediate_size=div_even(config.moe_intermediate_size, self.tp_size)
+            )
+        self.experts = FP8Experts(experts_config, block_size=(block, block))
+        self.shared_expert = GatedMLP(
+            config, intermediate_size=config.shared_expert_intermediate_size
+        )
         self.shared_expert_gate = LinearReplicated(config.hidden_size, 1, has_bias=False)
 
     # BaseOP only visits tensors and other BaseOPs. Keep the HF module's
     # parameters under the same experts.* keys, including on the meta device.
     def state_dict(self, *, prefix="", result=None):
         result = super().state_dict(prefix=prefix, result=result)
-        return self.experts.state_dict(destination=result, prefix=_concat_prefix(prefix, "experts."))
+        return self.experts.state_dict(
+            destination=result, prefix=_concat_prefix(prefix, "experts.")
+        )
 
     def load_state_dict(self, state_dict, *, prefix="", _internal=False):
         weights = {}
@@ -62,6 +78,10 @@ class Qwen4SparseMoeBlock(BaseOP):
         shared_expert_output = self.shared_expert.down_proj.forward(F.silu(gate) * up)
         _, routing_weights, selected_experts = self.gate.forward(hidden_states)
         # Stock FP8Experts.forward loops over experts. Use HF's grouped path directly.
-        expert_output = fp8_grouped_mm_experts_forward(self.experts, hidden_states, selected_experts, routing_weights)
+        expert_output = fp8_grouped_mm_experts_forward(
+            self.experts, hidden_states, selected_experts, routing_weights
+        )
+        if self.tp_size > 1:
+            expert_output = self._comm.all_reduce(expert_output)
         shared_gate = self.shared_expert_gate.forward(hidden_states).sigmoid()
         return expert_output + shared_gate * shared_expert_output
