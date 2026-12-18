@@ -16,6 +16,7 @@ os.environ.setdefault('TOKENIZERS_PARALLELISM','false')
 
 import torch
 
+from . import qwen4
 from .common import ROOT, save_json, source_hashes
 
 AUDIT={'active':False}
@@ -174,14 +175,17 @@ def mini(args,cases):
 def transformers_run(args,cases):
     from transformers import AutoModelForImageTextToText,AutoConfig
     config=AutoConfig.from_pretrained(args.model)
-    quant=getattr(config,'quantization_config',None)
-    if quant:
-        # Community checkpoint has a tied BF16 lm_head, no output-head scale.
-        # HF names that module "lm_head", not the config's "model.lm_head".
-        quant['modules_to_not_convert']=list(quant.get('modules_to_not_convert',[]))+['lm_head']
-        save_json(args.output/'effective_reference_quant_config.json',quant)
-    model,info=AutoModelForImageTextToText.from_pretrained(args.model,config=config,
-        dtype=torch.bfloat16,device_map='cuda',attn_implementation='sdpa',output_loading_info=True)
+    if config.model_type in qwen4.MODEL_TYPES:
+        model, info = qwen4.load_transformers_model(args.model, config)
+    else:
+        quant=getattr(config,'quantization_config',None)
+        if quant:
+            # Community checkpoint has a tied BF16 lm_head, no output-head scale.
+            # HF names that module "lm_head", not the config's "model.lm_head".
+            quant['modules_to_not_convert']=list(quant.get('modules_to_not_convert',[]))+['lm_head']
+            save_json(args.output/'effective_reference_quant_config.json',quant)
+        model,info=AutoModelForImageTextToText.from_pretrained(args.model,config=config,
+            dtype=torch.bfloat16,device_map='cuda',attn_implementation='sdpa',output_loading_info=True)
     save_json(args.output/'loading_info.json',info)
     assert not info.get('missing_keys') and not info.get('mismatched_keys'),info
     model.eval()
@@ -209,7 +213,7 @@ def sglang_run(args,cases):
     engine=sglang.Engine(model_path=args.model,dtype='bfloat16',context_length=2048,
         max_running_requests=8,max_total_tokens=8192,max_mamba_cache_size=64,
         mem_fraction_static=args.mem_fraction_static,disable_cuda_graph=True,disable_prefill_cuda_graph=True,
-        chunked_prefill_size=2048,random_seed=0,log_level='warning')
+        chunked_prefill_size=2048,random_seed=0,log_level='warning', **qwen4.sglang_kwargs(args.model))
     try:
         for c in cases:
             jobs=[('decode',0,c['teacher_tokens'])]+[(f'cold{s}',s,[c['teacher_tokens'][s]]) for s in c['cold_steps']]

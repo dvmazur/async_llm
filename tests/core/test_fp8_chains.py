@@ -184,6 +184,37 @@ def test_moe_observer_preserves_outputs_routes_and_restores_on_failure(monkeypat
         assert moe.fused_experts_impl is native
 
 
+def test_qwen4_observer_counts_grouped_mm_and_restores_loader(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import minisgl.core as core
+    from minisgl.models.qwen4_config import Qwen4Config
+    from transformers.integrations import finegrained_fp8 as fp8
+
+    batch = SimpleNamespace(is_mixed=False, is_prefill=True)
+    monkeypatch.setattr(core, "get_global_ctx", lambda: SimpleNamespace(batch=batch))
+    grouped = Mock()
+    kernel = fp8.FineGrainedFP8(matmul=None, batched_matmul=None, grouped_matmul=grouped)
+    monkeypatch.setattr(fp8, "load_finegrained_fp8_kernel", lambda: kernel)
+    weight = torch.empty(1, dtype=torch.float8_e4m3fn)
+    x, scale, offsets = object(), object(), object()
+    with pytest.raises(RuntimeError, match="deliberate"):
+        with count_moe_calls(True, Mock(spec=Qwen4Config)) as counts:
+            call = fp8.load_finegrained_fp8_kernel().grouped_matmul
+            assert call(x, weight, scale, offsets=offsets) is grouped.return_value
+            grouped.assert_called_once_with(x, weight, scale, offsets=offsets)
+            batch.is_prefill = False
+            call(x, weight, scale)
+            batch.is_mixed = True
+            call(x, weight, scale)
+            with pytest.raises(AssertionError):
+                call(x, weight.float(), scale)
+            assert counts == dict(prefill=1, decode=1, mixed=1)
+            raise RuntimeError("deliberate")
+    assert fp8.load_finegrained_fp8_kernel() is kernel
+
+
 def test_mixed_moe_coverage_cannot_be_replaced_by_separate_prefill_and_decode():
     storage = dict(num_experts=4, fp8_expert_tensors=2, moe_fp8_prefill_calls=3,
                    moe_fp8_decode_calls=7, moe_fp8_mixed_calls=0)

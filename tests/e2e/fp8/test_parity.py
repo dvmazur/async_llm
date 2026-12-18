@@ -61,12 +61,13 @@ def test_shared_cache_external_parity(shared_cache_artifacts):
     assert result["passed"], result["metrics"]
 
 
-def test_shared_batched_external_parity(shared_batched_artifacts):
+def test_shared_batched_external_parity(shared_batched_artifacts, fp8_config):
+    from . import qwen4
     from .shared_batch import check_coverage
     mode = 'shared-batched'
     result = _external_result(shared_batched_artifacts, mode)
     coverage = json.loads((shared_batched_artifacts.mini(mode)/'batch_coverage.json').read_text())
-    check_coverage(coverage)
+    check_coverage(coverage, eager=qwen4.is_qwen4(fp8_config.model))
     assert result['metrics']['mini']['prefill']['positions'] >= 32
     assert result['metrics']['mini']['decode']['positions'] >= 400
     assert result['relative_tolerance_percent'] == 100

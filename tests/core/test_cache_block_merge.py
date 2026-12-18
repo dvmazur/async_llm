@@ -218,3 +218,55 @@ def test_append_block_matches_copied_merge(runtime) -> None:
         assert allocator.num_free_pages == free_pages_before
 
     loop.run_until_complete(run())
+
+
+@torch.inference_mode()
+def test_join_copies_qsa_and_ple_slots(runtime):
+    from minisgl.kvcache.qsa_pool import QSAPool
+
+    _, llm = runtime
+    session = llm.async_engine.session
+    pool = session.kv_cache
+    if not isinstance(pool, QSAPool):
+        pytest.skip("requires a QSA checkpoint")
+    left, right = session.create_block(), session.create_block()
+    blocks = [left, right]
+    try:
+        session.prefill_block(left, torch.tensor([11, 12, 13], dtype=torch.int32))
+        session.prefill_block(right, torch.tensor([14, 15, 16], dtype=torch.int32), context=[left])
+        sources = torch.cat((left.token_slots_tensor(), right.token_slots_tensor())).long()
+        n = left.num_tokens
+        positions = pool.rope_positions[sources].clone()
+        positions[n:] += left.mrope_span
+        shift = left.mrope_span
+
+        # Snapshot each source before append can reuse the spare slots in the left page.
+        tables = [pool.token_ids, *pool.ple_conv.values()]
+        expected = [table[sources] for table in tables]
+        group_values = {}
+        for i, indexer in enumerate(pool.indexers):
+            keys, values = (cache(i).flatten(0, 1) for cache in (pool.k_cache, pool.v_cache))
+            k = keys[sources]
+            if shift:
+                delta = torch.full_like(sources[n:], shift)
+                k[n:] = session.sc_attn._rope(k[n:].float(), delta).to(k.dtype)
+            tables.extend((keys, values))
+            expected.extend((k, values[sources]))
+            # Both source blocks have three tokens. Every complete group crosses the join.
+            raw = pool.raw_index_keys[i, sources]
+            tables.append(pool.raw_index_keys[i])
+            expected.append(raw)
+            windows = torch.stack([raw[j:j+4] for j in range(3)])
+            group_values[i] = indexer.group_keys(windows, positions[:3], pool.rotary)
+        merged = session.merge_blocks(left, right)
+        blocks.append(merged)
+        for joined in (merged, session.append_block(left, right)):
+            slots = joined.token_slots_tensor().long()
+            for table, want in zip(tables, expected, strict=True):
+                torch.testing.assert_close(table[slots], want, atol=0, rtol=0)
+            torch.testing.assert_close(pool.rope_positions[slots], positions, atol=0, rtol=0)
+            for layer, want in group_values.items():
+                torch.testing.assert_close(pool.index_window_keys[layer, slots[3:]], want, atol=0, rtol=0)
+    finally:
+        for block in blocks:
+            session.free_block(block)

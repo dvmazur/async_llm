@@ -147,7 +147,7 @@ def mini_serving(args, cases, *, page_size=1):
     original_sample = llm.engine.sampler.sample
     original_fla = gdn._fla_chunk, gdn._fla_recurrent
     forwards = []
-    with count_moe_calls(args.require_moe) as moe_calls:
+    with count_moe_calls(args.require_moe, llm.engine.config.model_config) as moe_calls:
         try:
             assert llm.engine.ctx.gdn_state is not None, "expected a hybrid Qwen GDN checkpoint"
             if args.disable_fla:
