@@ -61,9 +61,9 @@ llm = AsyncLLM(
 )
 </pre>
 
-The adapter directory must contain adapter_config.json and one or more
-adapter_model*.safetensors files. The merge path accepts ordinary LoRA adapters. It rejects adapter bias, DoRA,
-rank-stabilized scaling, per-module rank/alpha patterns, and quantized base weights.
+Use an unquantized base model and a standard PEFT LoRA adapter with a single
+rank and alpha. The loader reads adapter_config.json and adapter_model*.safetensors,
+and uses complete A/B pairs. It does not validate adapter variants or target coverage.
 
 For the server, pass --lora-adapter-path /models/my-lora-adapter.
 

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import glob
+import json
 import re
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Dict, Iterator, Tuple
 
 import safetensors
@@ -122,6 +124,39 @@ def _get_expert_stack_info(key: str) -> tuple[str, int] | None:
     return f"{match.group('prefix')}.{packed_name}", int(match.group("idx"))
 
 
+def load_lora_deltas(adapter_path: str) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
+    """Read standard PEFT factors as base weight name -> (B, A, scale)."""
+    path = Path(adapter_path).expanduser()
+    config = json.loads((path / "adapter_config.json").read_text())
+    scale = config["lora_alpha"] / config["r"]
+    index = path / "adapter_model.safetensors.index.json"
+    if index.is_file():
+        files = sorted({path / name for name in json.loads(index.read_text())["weight_map"].values()})
+    else:
+        files = sorted(path.glob("adapter_model*.safetensors"))
+    if not files or any(not file.is_file() for file in files):
+        raise FileNotFoundError(f"Missing LoRA weights in {path}")
+
+    factors: dict[str, dict[str, torch.Tensor]] = {}
+    for file in files:
+        with safetensors.safe_open(str(file), framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                match = re.fullmatch(r"(.+)\.lora_([AB])(?:\.[^.]+)?\.weight", key)
+                if not match:
+                    continue
+                name, slot = match.groups()
+                name = name.removeprefix("base_model.model.").removeprefix("base_model.")
+                name = name.replace("model.language_model.", "model.", 1)
+                if name.startswith("layers."):
+                    name = "model." + name
+                factors.setdefault(name + ".weight", {})[slot] = handle.get_tensor(key).float()
+
+    deltas = {name: (pair["B"], pair["A"], scale) for name, pair in factors.items() if len(pair) == 2}
+    if not deltas:
+        raise ValueError(f"No LoRA A/B pairs found in {path}")
+    return deltas
+
+
 def load_weight(model_path: str, device: torch.device, *,
                 quantization: str | None = None,
                 lora_adapter_path: str | None = None) -> Iterator[Tuple[str, torch.Tensor]]:
@@ -132,7 +167,6 @@ def load_weight(model_path: str, device: torch.device, *,
 
     if lora_adapter_path is not None and quantization is not None:
         raise ValueError("LoRA merge requires unquantized base weights")
-    from minisgl.lora import load_lora_deltas
 
     lora_deltas = load_lora_deltas(lora_adapter_path) if lora_adapter_path else {}
     model_folder = download_hf_weight(model_path)
@@ -185,13 +219,8 @@ def load_weight(model_path: str, device: torch.device, *,
                 if config.is_hybrid:
                     name = name.replace("model.language_model.", "model.", 1)
                 name = name.removeprefix("language_model.")
-                if name.endswith(".weight") and name in lora_deltas:
+                if name in lora_deltas:
                     b, a, scale = lora_deltas.pop(name)
-                    if tuple(b.shape[:1]) + tuple(a.shape[1:]) != tuple(raw.shape):
-                        raise ValueError(
-                            f"LoRA shape mismatch for {name}: B={tuple(b.shape)}, "
-                            f"A={tuple(a.shape)}, base={tuple(raw.shape)}"
-                        )
                     delta = torch.matmul(b.to(device), a.to(device)) * scale
                     raw = (raw.float() + delta).to(raw.dtype)
                 tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config)
@@ -219,7 +248,5 @@ def load_weight(model_path: str, device: torch.device, *,
                 else:  # Normal dense model
                     yield out[0], out[1]
 
-    if lora_deltas:
-        raise ValueError(f"LoRA adapter targets were not found in base model: {sorted(lora_deltas)}")
     assert not merge_buf, f"Incomplete merge groups in checkpoint: {list(merge_buf.keys())}"
     assert not expert_buf, f"Incomplete expert tensors in checkpoint: {list(expert_buf.keys())}"
