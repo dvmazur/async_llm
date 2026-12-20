@@ -124,7 +124,9 @@ def _get_expert_stack_info(key: str) -> tuple[str, int] | None:
     return f"{match.group('prefix')}.{packed_name}", int(match.group("idx"))
 
 
-def load_lora_deltas(adapter_path: str) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
+def load_lora_deltas(
+    adapter_path: str, device: torch.device
+) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
     """Read standard PEFT factors as base weight name -> (B, A, scale)."""
     path = Path(adapter_path).expanduser()
     config = json.loads((path / "adapter_config.json").read_text())
@@ -142,7 +144,7 @@ def load_lora_deltas(adapter_path: str) -> dict[str, tuple[torch.Tensor, torch.T
 
     factors: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
     for file in files:
-        with safetensors.safe_open(str(file), framework="pt", device="cpu") as handle:
+        with safetensors.safe_open(str(file), framework="pt", device=str(device)) as handle:
             for key in handle.keys():
                 match = re.fullmatch(r"(.+)\.lora_([AB])(\.[^.]+)?\.weight", key)
                 if not match:
@@ -183,7 +185,7 @@ def load_weight(model_path: str, device: torch.device, *,
     if lora_adapter_path is not None and quantization is not None:
         raise ValueError("LoRA merge requires unquantized base weights")
 
-    lora_deltas = load_lora_deltas(lora_adapter_path) if lora_adapter_path else {}
+    lora_deltas = load_lora_deltas(lora_adapter_path, device) if lora_adapter_path else {}
     model_folder = download_hf_weight(model_path)
     hf_config = cached_load_hf_config(model_path)
     config = ModelConfig.from_hf(hf_config)
@@ -241,7 +243,7 @@ def load_weight(model_path: str, device: torch.device, *,
                             f"LoRA shape mismatch for {name}: A={tuple(a.shape)}, "
                             f"B={tuple(b.shape)}, base={tuple(raw.shape)}"
                         )
-                    delta = torch.matmul(b.to(device), a.to(device)) * scale
+                    delta = torch.matmul(b, a) * scale
                     raw = (raw.float() + delta).to(raw.dtype)
                 tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config)
                 del raw
