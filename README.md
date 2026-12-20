@@ -63,7 +63,9 @@ llm = AsyncLLM(
 
 Use an unquantized base model and a standard PEFT LoRA adapter with a single
 rank and alpha. The loader reads adapter_config.json and adapter_model*.safetensors,
-and uses complete A/B pairs. It does not validate adapter variants or target coverage.
+and requires a complete A/B pair for each LoRA target. Each target must match
+a base weight by name, and the factor shapes must match the configured rank
+and base weight dimensions.
 
 For the server, pass --lora-adapter-path /models/my-lora-adapter.
 
