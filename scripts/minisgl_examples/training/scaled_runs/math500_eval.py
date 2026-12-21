@@ -1,11 +1,17 @@
 import asyncio
+import csv
 import gzip
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +23,7 @@ from minisgl.training import RecordedAsyncLLM
 from minisgl_examples.training.recording import build_training_example, record_sample
 from minisgl_examples.training.scaled_runs import asyncllm_run as run
 from minisgl_examples.training.scaled_runs.math500_common import (
+    ARROW_FILE,
     DATASET,
     INPUTS,
     INSTRUCTIONS,
@@ -28,6 +35,10 @@ from minisgl_examples.training.scaled_runs.math500_common import (
     save,
     score,
 )
+
+# Nirvana: edit only this path. The file must be readable on the after worker.
+# Set to None to run the original teacher -> small -> SFT -> after workflow.
+LORA_SWEEP_ARCHIVE = "/mnt/lora-sweep.tar"
 
 
 def boxed_answers(text: str) -> list[str]:
@@ -122,6 +133,7 @@ async def collect_correction_example(
     precision: str,
     correction_protocol: str = CORRECTION_PROTOCOL,
     stop_at_first_eos: bool = False,
+    record_training: bool = True,
 ) -> dict[str, Any]:
     """Collect one format-v2 trace while reusing a caller-owned inference engine."""
     if not -1 <= k_steps < max_tokens:
@@ -163,11 +175,14 @@ async def collect_correction_example(
     eos_token_positions: list[int] = []
     injection_trace_step = None
     try:
-        with RecordedAsyncLLM(llm) as recorded:
+        # Evaluation only needs the answer. Avoid storing a replay and computing
+        # a full-vocabulary log_softmax per token across the checkpoint sweep.
+        recorder = RecordedAsyncLLM(llm) if record_training else None
+        with recorder if recorder is not None else nullcontext(llm) as recorded:
             prompt = await recorded.create_block()
             output = await recorded.create_block()
-            if correction_in_prefill:
-                injection_trace_step = recorded.get_trace().steps
+            if correction_in_prefill and recorder is not None:
+                injection_trace_step = recorder.get_trace().steps
             await recorded.forward(prefill_ids, write_to=prompt, return_logits=False)
             context = AsyncContext([prompt, output], next_input_id=int(prompt_ids[-1]))
 
@@ -178,15 +193,17 @@ async def collect_correction_example(
                     if inject_in_output and generated:
                         # Commit the last sampled token before appending live input.
                         await recorded.forward(cache_view=context, return_logits=False)
-                    injection_trace_step = recorded.get_trace().steps
+                    if recorder is not None:
+                        injection_trace_step = recorder.get_trace().steps
                     await recorded.forward(
                         correction_ids,
                         cache_view=[prompt],
                         write_to=prompt,
                         return_logits=False,
                     )
-                trace = recorded.get_trace()
-                batch_cursor, row_cursor = len(trace.batches), trace.num_tokens
+                if recorder is not None:
+                    trace = recorder.get_trace()
+                    batch_cursor, row_cursor = len(trace.batches), trace.num_tokens
                 if inject_in_output:
                     live_ids = (
                         correction_ids
@@ -201,25 +218,26 @@ async def collect_correction_example(
                     write_end = output.num_tokens + 1
                     result = await recorded.forward(cache_view=context)
                 token = int(result.logits.argmax().item())
-                record_sample(
-                    recorded,
-                    samples,
-                    block_id=output.block_id,
-                    write_end=write_end,
-                    batch_cursor=batch_cursor,
-                    row_cursor=row_cursor,
-                    token=token,
-                    logits=result.logits,
-                )
+                if recorder is not None:
+                    record_sample(
+                        recorder,
+                        samples,
+                        block_id=output.block_id,
+                        write_end=write_end,
+                        batch_cursor=batch_cursor,
+                        row_cursor=row_cursor,
+                        token=token,
+                        logits=result.logits,
+                    )
 
                 generated.append(token)
                 context.next_input_id = token
                 if token == tokenizer.eos_token_id:
                     eos_token_positions.append(len(generated) - 1)
-                    if stop_at_first_eos or k_steps == -1 or injection_trace_step is not None:
+                    if stop_at_first_eos or generation_step >= k_steps:
                         break
 
-            training = build_training_example(recorded, samples)
+            training = build_training_example(recorder, samples) if recorder is not None else {}
 
         pre_correction_tokens = generated[:k_steps] if k_steps >= 0 else generated[:]
         output_text = tokenizer.decode(generated, skip_special_tokens=True)
@@ -238,6 +256,7 @@ async def collect_correction_example(
             "precision": precision,
             "correction_protocol": correction_protocol,
             "injection_trace_step": injection_trace_step,
+            "correction_delivered": 0 <= k_steps < len(generated),
             "correction_tokens": correction_ids.tolist(),
             "pre_correction_tokens": pre_correction_tokens,
             "pre_correction_text": pre_correction_text,
@@ -282,10 +301,16 @@ def rollout_cache(role, policy, k):
     return Path(run.state_dir) / namespace / str(TOKEN_CAP) / policy / role / str(k)
 
 
-def export_rollouts(role, policy, count):
-    from contextlib import nullcontext
+def split_manifest(role):
+    if role != "after":
+        return {}
+    return json.loads(
+        Path(os.environ.get("MATH500_SPLIT", INPUTS / "trained/split.json")).read_text()
+    )
 
-    manifest = json.loads((INPUTS / "trained/split.json").read_text()) if role == "after" else {}
+
+def export_rollouts(role, policy, count):
+    manifest = split_manifest(role)
     train_ids = set(manifest.get("train", []))
     strict, final = {}, {}
     for k in KS:
@@ -440,6 +465,32 @@ async def measure(role):
         except torch.OutOfMemoryError as error:
             print(f"CUDA allocation failed: {error}", file=sys.stderr, flush=True)
             raise SystemExit(75) from error
+    if role in ("teacher", "small") and LORA_SWEEP_ARCHIVE is not None:
+        save(OUT / "metrics.json", {"role": role, "sweep_only": True})
+        print(f"Skipping {role} generation for the existing LoRA bundle", flush=True)
+        return
+    if role == "after" and "MATH500_ADAPTER" not in os.environ:
+        if LORA_SWEEP_ARCHIVE is not None:
+            archive = Path(os.path.expandvars(LORA_SWEEP_ARCHIVE))
+            if not archive.is_file():
+                raise FileNotFoundError(
+                    f"Set LORA_SWEEP_ARCHIVE in math500_eval.py to a local file on after: {archive}"
+                )
+            arrows = list(run.input_dir.rglob(ARROW_FILE))
+            if len(arrows) != 1:
+                raise ValueError(f"Attach one {ARROW_FILE} under extra_data")
+            root = run.work_dir / "adapters"
+            with tarfile.open(archive) as source:
+                for member in source:
+                    if not member.isfile():
+                        raise ValueError(f"Expected regular files in {archive}")
+                    source.extract(member, root, filter="data")
+            return evaluate_adapters(root, arrows[0])
+        if (INPUTS / "trained/sweep-only.json").is_file() and not (
+            INPUTS / "trained/checkpoint"
+        ).is_dir():
+            raise ValueError("SFT skipped. Use the same LORA_SWEEP_ARCHIVE setting on every node.")
+
     devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     devices = (
         devices.split(",")
@@ -464,7 +515,7 @@ async def measure(role):
                 sys.argv[0],
                 "merge",
                 run.model,
-                str(INPUTS / "trained/checkpoint"),
+                os.environ.get("MATH500_ADAPTER", str(INPUTS / "trained/checkpoint")),
                 model,
             ],
             env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
@@ -551,9 +602,7 @@ async def measure_worker(role, rank):
     vocab = json.dumps(engine.tokenizer.get_vocab(), sort_keys=True, ensure_ascii=False).encode()
     if rank == 0 and tp_rank == 0:
         (OUT / "vocab.sha256").write_text(hashlib.sha256(vocab).hexdigest())
-    manifest = (
-        json.loads((INPUTS / "trained" / "split.json").read_text()) if role == "after" else {}
-    )
+    manifest = split_manifest(role)
     train_ids = set(manifest.get("train", []))
     eos_policy = os.environ.get("MATH500_EOS_POLICY", "after_delivery")
     if eos_policy not in {"after_delivery", "first_eos"}:
@@ -631,6 +680,7 @@ async def measure_worker(role, rank):
                             max_tokens=TOKEN_CAP,
                             precision=precision,
                             stop_at_first_eos=eos_policy == "first_eos",
+                            record_training="MATH500_ADAPTER" not in os.environ,
                         )
                         for i in indices
                     )
@@ -649,7 +699,7 @@ async def measure_worker(role, rank):
                         "answer": x["answer"],
                         "generated_answer": x["output_text"],
                         "label": x["answer_evaluation"]["label"],
-                        "correction_delivered": x["injection_trace_step"] is not None,
+                        "correction_delivered": x["correction_delivered"],
                         "final_box_correct": bool(
                             x["answer_evaluation"]["answers"]
                             and x["answer_evaluation"]["answers"][-1]["correct"]
@@ -689,3 +739,131 @@ async def measure_worker(role, rank):
                         entries.clear()
     finally:
         await engine.close()
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def validate_adapters(root, model, arrow):
+    spec = json.loads((root / "sweep.json").read_text())
+    if spec["model"] != model or spec["dataset_sha256"] != sha256(arrow):
+        raise ValueError(f"Expected {spec['model']} and the original Sharded MATH-500 Arrow file")
+    split = json.loads((root / "split.json").read_text())
+    train, test = set(split["train"]), set(split["test"])
+    if not train or not test or train & test or not (train | test) <= set(range(500)):
+        raise ValueError("Invalid train/test IDs")
+    adapters = spec["adapters"]
+    if not adapters:
+        raise ValueError("Empty sweep")
+    for name, hashes in adapters.items():
+        if not re.fullmatch(r"checkpoint-[0-9]+", name):
+            raise ValueError(f"Invalid checkpoint name {name}")
+        for filename in ("adapter_config.json", "adapter_model.safetensors"):
+            path = root / "checkpoints" / name / filename
+            if sha256(path) != hashes[filename]:
+                raise ValueError(f"Checksum mismatch: {path}")
+    return spec, split
+
+
+def summarize_adapter(name, results, ks, split):
+    """Rank by strict accuracy on the full grid. Keep unseen and held-out IDs separate."""
+    train, test = set(split["train"]), set(split["test"])
+    row = {
+        "checkpoint": name,
+        "correct": 0,
+        "total": 0,
+        "final_box_correct": 0,
+        "unseen_correct": 0,
+        "unseen_total": 0,
+        "held_out_correct": 0,
+        "held_out_total": 0,
+    }
+    for k in ks:
+        answers = json.loads((results / str(k) / "answers.json").read_text())
+        if [(a["index"], a["k"]) for a in answers] != [(i, k) for i in range(500)]:
+            raise ValueError(f"Incomplete or unordered answers for {name}, K={k}")
+        row[f"k_{k}"] = sum(a["correct"] for a in answers)
+        row["correct"] += row[f"k_{k}"]
+        row["total"] += len(answers)
+        row["final_box_correct"] += sum(a["final_box_correct"] for a in answers)
+        for key, ids in (("unseen", set(range(500)) - train), ("held_out", test)):
+            row[f"{key}_correct"] += sum(answers[i]["correct"] for i in ids)
+            row[f"{key}_total"] += len(ids)
+    row["accuracy"] = row["correct"] / row["total"]
+    return row
+
+
+def publish_ranking(out, rows, expected):
+    ranking = sorted(rows, key=lambda x: (-x["correct"], x["checkpoint"]))
+    leaders = [r["checkpoint"] for r in ranking if r["correct"] == ranking[0]["correct"]]
+    report = {
+        "completed": len(rows),
+        "expected": expected,
+        "best": leaders if len(rows) == expected else [],
+        "ranking": ranking,
+    }
+    if report["best"]:
+        # Keep the ordinary after outputs at their original paths for consumers.
+        winner = out / report["best"][0]
+        report.update(json.loads((winner / "metrics.json").read_text()))
+        for k in KS:
+            shutil.copytree(winner / str(k), out / str(k), dirs_exist_ok=True)
+        shutil.copyfile(winner / "vocab.sha256", out / "vocab.sha256")
+    with (out / "ranking.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=ranking[0].keys())
+        writer.writeheader()
+        writer.writerows(ranking)
+    (out / "metrics.json").write_text(json.dumps(report, indent=2))
+    print(
+        json.dumps({"event": "sweep_progress", "completed": len(rows), "leaders": leaders}),
+        flush=True,
+    )
+
+
+def evaluate_adapters(root, arrow):
+    model, work, state, out = Path(run.model), run.work_dir, run.state_dir, OUT
+    rollout = Path(sys.argv[0]).resolve()
+    spec, split = validate_adapters(root, os.environ["ASYNCLLM_MODEL"], arrow)
+    settings = {
+        "engine": os.environ["ASYNCLLM_ENGINE_COMMIT"],
+        "base_config": sha256(model / "config.json"),
+        "tp": os.getenv("MATH500_TP_SIZE", "1"),
+        "eos_policy": os.getenv("MATH500_EOS_POLICY", "after_delivery"),
+        "ks": KS,
+        "max_tokens": TOKEN_CAP,
+        "split": split,
+        "bundle": spec,
+    }
+    encoded = json.dumps(settings, sort_keys=True).encode()
+    cache = state / "sweep" / hashlib.sha256(encoded).hexdigest()
+    (out / "sweep.json").write_bytes(encoded)
+    names = sorted(spec["adapters"])
+    rows = []
+    for name in names:
+        saved = cache / name
+        results = saved / "results"
+        done = saved / "complete"
+        print(
+            f"Evaluating {name} ({len(rows) + 1}/{len(names)}), resumed={done.exists()}", flush=True
+        )
+        if not done.exists():
+            results.mkdir(parents=True, exist_ok=True)
+            # One CPU merge and one FP16 model on disk at a time. Each evaluation
+            # launches a fresh process, including its own TP groups and CUDA state.
+            with tempfile.TemporaryDirectory(dir=work) as scratch:
+                env = dict(
+                    os.environ,
+                    ASYNCLLM_WORK_DIR=scratch,
+                    ASYNCLLM_OUTPUT_DIR=str(results),
+                    ASYNCLLM_STATE_DIR=str(saved),
+                    MATH500_ADAPTER=str(root / "checkpoints" / name),
+                    MATH500_SPLIT=str(root / "split.json"),
+                )
+                subprocess.run([sys.executable, str(rollout)], env=env, check=True)
+        row = summarize_adapter(name, results, KS, split)
+        done.touch()
+        shutil.copytree(results, out / name, dirs_exist_ok=True)
+        rows.append(row)
+        publish_ranking(out, rows, len(names))

@@ -12,6 +12,16 @@ from minisgl_examples.training.scaled_runs.sft_data import prepare, save
 
 
 def train():
+    # The existing data edges convey the evaluation-only mode between machines.
+    inputs = Path(os.environ["INPUT_DATA_PATH"])
+    for role in ("teacher", "small"):
+        metrics = inputs / role / "metrics.json"
+        if metrics.is_file() and json.loads(metrics.read_text()).get("sweep_only"):
+            print("Skipping training for the existing LoRA bundle", flush=True)
+            save(run.state_dir / "sweep-only.json", {"sweep_only": True})
+            save(run.output_dir / "metrics.json", {"sweep_only": True})
+            return
+
     from transformers import AutoTokenizer
 
     config_path = Path(os.environ["SFT_CONFIG"])

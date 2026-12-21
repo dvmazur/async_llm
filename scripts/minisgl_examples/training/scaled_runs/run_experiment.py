@@ -4,6 +4,7 @@ import ast
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -132,6 +133,7 @@ def run_logged(command, cwd, environment, logs, timeout):
     process = subprocess.Popen(
         command,
         cwd=cwd,
+        start_new_session=True,
         env=environment,
         text=True,
         errors="replace",
@@ -151,7 +153,8 @@ def run_logged(command, cwd, environment, logs, timeout):
     try:
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        process.kill()
+        # Stop merge and GPU workers too, or their open pipes can block log export.
+        os.killpg(process.pid, signal.SIGKILL)
         process.wait()
         raise RuntimeError(f"{command[-1]} exceeded {timeout / 60:.0f} minutes")
     finally:
@@ -192,6 +195,7 @@ def main():
         extra = inputs / "extra_data"
         variables = layout(sources, work, model_dir, extra if extra.exists() else None)
         environment = experiment_environment(base, variables, runtime_dir)
+        environment["ASYNCLLM_ENGINE_COMMIT"] = engine_commit
         subprocess.run(
             [
                 sys.executable,
