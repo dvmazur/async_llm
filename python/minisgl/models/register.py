@@ -24,6 +24,9 @@ _MODEL_REGISTRY = {
     "Qwen3MoeForCausalLM": ModelEntry(".qwen3_moe", "Qwen3MoeForCausalLM", ModelConfig),
     "Qwen3_5ForConditionalGeneration": ModelEntry(".qwen3_5", "Qwen3_5ForCausalLM", MSglQwen3_5Config),
     "Qwen3_5ForCausalLM": ModelEntry(".qwen3_5", "Qwen3_5ForCausalLM", MSglQwen3_5Config),
+    "Qwen3_5MoeForCausalLM": ModelEntry(
+        ".qwen3_5_moe", "Qwen3_5MoeForCausalLM", MSglQwen3_5Config
+    ),
     "Qwen3_5MoeForConditionalGeneration": ModelEntry(
         ".qwen3_5_moe", "Qwen3_5MoeForCausalLM", MSglQwen3_5Config
     ),

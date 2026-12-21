@@ -43,15 +43,26 @@ def _rows(
     return rows
 
 
+def validate_hf_model_type(model_type: str) -> None:
+    if model_type not in {
+        "qwen3",
+        "qwen3_moe",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen3_5",
+        "qwen3_5_moe",
+    }:
+        raise ValueError("Replay supports Qwen3 and Qwen3.5 dense and MoE models")
+
+
 def _forward(
     model: torch.nn.Module, trace: Trace, rows: torch.Tensor | None, hidden_only: bool
 ) -> torch.Tensor:
     get_base_model = getattr(model, "get_base_model", None)
     base_model = get_base_model() if callable(get_base_model) else model
-    if base_model.config.model_type not in {"qwen3", "qwen3_5_text", "qwen3_5"}:
-        raise ValueError("Only dense text Qwen3 and Qwen3.5 are supported")
+    validate_hf_model_type(base_model.config.model_type)
     backbone = base_model.model
-    if base_model.config.model_type == "qwen3_5":
+    if base_model.config.model_type in {"qwen3_5", "qwen3_5_moe"}:
         backbone = backbone.language_model
     config, rotary = backbone.config, backbone.rotary_emb
     if getattr(rotary, "rope_type", "default") != "default":
@@ -59,7 +70,7 @@ def _forward(
     if getattr(backbone, "has_sliding_layers", False) or config.attention_dropout:
         raise NotImplementedError("Replay requires full attention and zero attention dropout")
     kwargs = {}
-    if "linear_attention" in config.layer_types:
+    if "linear_attention" in getattr(config, "layer_types", ()):
         from .gdn import GDNReplay
 
         if config.hidden_act not in {"silu", "swish"}:
@@ -104,7 +115,10 @@ def _forward(
     output = (backbone if hidden_only else model)(
         # The replay attention backend applies the recorded block-relative rotations.
         position_ids=torch.zeros_like(trace.input_ids)[None],
-        attention_mask={"full_attention": None, "linear_attention": None},
+        # Qwen3 MoE uses a single causal mask. The replay wrapper handles visibility.
+        attention_mask=None
+        if config.model_type == "qwen3_moe"
+        else {"full_attention": None, "linear_attention": None},
         use_cache=False,
         replay=trace,
         inv_freq=rotary.inv_freq,

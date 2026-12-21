@@ -922,6 +922,9 @@ def chunk_read_backward(
             QUERIES,
             **_launch("read_state", query.device),
         )
+        # SM75 has 64 KiB of shared memory per block. The 32x32 tile exceeds
+        # that limit for Qwen3.5's 128-wide keys.
+        turing = torch.cuda.get_device_capability(query.device) == (7, 5)
         _chunk_read_query[(len(targets), heads)](
             query,
             scores,
@@ -943,8 +946,8 @@ def chunk_read_backward(
             columns,
             CHUNK,
             width,
-            COLUMNS,
-            QUERIES,
+            16 if turing else COLUMNS,
+            16 if turing else QUERIES,
             **_launch("read_query", query.device),
         )
     return grad_query

@@ -1,8 +1,10 @@
 # Training from AsyncLLM traces
 
 Record asynchronous inference and replay it as a differentiable forward pass.
-Supports dense text **Qwen3** and text/image **Qwen3.5** using Hugging Face layers
-with live AsyncLLM weights or an HF model. The inference engine is unchanged.
+HF replay supports dense and MoE text models from **Qwen3** and **Qwen3.5**,
+plus image traces on dense Qwen3.5. Replay controls attention and GDN visibility.
+HF executes routing and experts with the student's weights. Live AsyncLLM weight
+binding supports dense models only.
 
 ## Pipeline
 
@@ -200,6 +202,6 @@ CUDA cases are skipped when CUDA is unavailable. Numerical parity uses tolerance
 because replay changes reduction order.
 
 Supported configurations require default RoPE, zero attention dropout, full
-attention (no sliding windows), and SiLU GDN convolution. Video inputs, MoE,
+attention (no sliding windows), and SiLU GDN convolution. Video inputs,
 externally modified recurrent states, and higher-order GDN gradients are
 unsupported.

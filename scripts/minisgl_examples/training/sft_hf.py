@@ -88,12 +88,29 @@ def _precision(fast: bool) -> tuple[dict[str, bool], str]:
 def _apply_lora(model: torch.nn.Module, args: argparse.Namespace) -> torch.nn.Module:
     from peft import LoraConfig, TaskType, get_peft_model
 
+    is_moe = model.config.get_text_config().model_type in {"qwen3_moe", "qwen3_5_moe_text"}
+    # PEFT can expand "all-linear" into packed parameters for Qwen3 MoE.
+    # Name the actual linear modules so routed experts stay opt-in.
+    targets: str | list[str] = "all-linear"
+    if is_moe:
+        output = model.get_output_embeddings()
+        targets = [
+            name
+            for name, module in model.named_modules()
+            if isinstance(module, torch.nn.Linear) and module is not output
+        ]
+    expert_parameters = None
+    if getattr(args, "lora_experts", False):
+        if not is_moe:
+            raise ValueError("--lora-experts requires Qwen3 or Qwen3.5 MoE")
+        expert_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]
     config = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=args.lora_rank,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
-        target_modules="all-linear",
+        target_modules=targets,
+        target_parameters=expert_parameters,
         bias="none",
     )
     return get_peft_model(model, config)
@@ -130,9 +147,28 @@ def _assert_reload_exact(expected: dict[str, Any], actual: dict[str, Any]) -> No
         )
 
 
+def _load_training_data(path: Path) -> dict[str, Any]:
+    """Read an SFT file or the completed per-example files of a correction run."""
+    if not path.is_dir():
+        return json.loads(path.read_text())
+    files = sorted(path.glob("[0-9]*-k[0-9]*.json"))
+    if not files:
+        raise ValueError(f"No correction traces in {path}")
+    samples = []
+    teacher = None
+    for file in files:
+        data = json.loads(file.read_text())
+        if teacher is None:
+            teacher = data["model"]
+        if data["model"] != teacher:
+            raise ValueError(f"Different teacher models in {path}")
+        samples.extend(data["examples"])
+    return {"model": teacher, "examples": samples}
+
+
 def train(args: argparse.Namespace) -> None:
     trace_options = _trace_options(args)
-    data = json.loads(args.data.read_text())
+    data = _load_training_data(args.data)
     raw_examples = data["examples"]
     dataset = TraceDataset(raw_examples, trace_options=trace_options)
     eval_examples = _select_eval_examples(raw_examples, args.eval_size, args.seed)
@@ -141,12 +177,17 @@ def train(args: argparse.Namespace) -> None:
     model_name = args.model or data["model"]
     factory, config = _model_factory(model_name, multimodal, args.model_revision)
     revision_args = {} if args.model_revision is None else {"revision": args.model_revision}
-    model = factory.from_pretrained(model_name, config=config, dtype=torch.float32, **revision_args)
+    precision_args, precision = _precision(args.fast)
+    base_dtype = torch.float32
+    if getattr(args, "lora_bf16_base", False):
+        if precision != "bf16":
+            raise ValueError("--lora-bf16-base requires --fast on a BF16-capable GPU")
+        base_dtype = torch.bfloat16
+    model = factory.from_pretrained(model_name, config=config, dtype=base_dtype, **revision_args)
     if args.lora:
         model = _apply_lora(model, args)
     processor_factory = AutoProcessor if multimodal else AutoTokenizer
     processor = processor_factory.from_pretrained(model_name, **revision_args)
-    precision_args, precision = _precision(args.fast)
 
     save_strategy = "no" if args.save_steps == 0 else "steps"
     accumulation_steps = args.gradient_accumulation_steps or math.ceil(
@@ -231,7 +272,7 @@ def train(args: argparse.Namespace) -> None:
             from peft import PeftModel
 
             base = factory.from_pretrained(
-                model_name, config=config, dtype=torch.float32, **revision_args
+                model_name, config=config, dtype=base_dtype, **revision_args
             )
             reloaded = PeftModel.from_pretrained(base, args.output).cuda().eval()
         else:
@@ -264,6 +305,8 @@ def train(args: argparse.Namespace) -> None:
         "loss_chunk_size": args.loss_chunk_size,
         "loss_checkpointing": args.loss_checkpointing,
         "lora": args.lora,
+        "lora_experts": getattr(args, "lora_experts", False),
+        "base_dtype": str(base_dtype),
         "trainable_parameters": trainable_parameters,
         "total_parameters": total_parameters,
         "log_history": result.metrics,
@@ -286,7 +329,10 @@ def _add_mine_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--data", type=Path, default=Path("training_runs/qwen3_sft_hf/trajectories.json")
+        "--data",
+        type=Path,
+        default=Path("training_runs/qwen3_sft_hf/trajectories.json"),
+        help="Training JSON file or correction traces directory",
     )
     parser.add_argument(
         "--output", type=Path, default=Path("training_runs/qwen3_sft_hf/checkpoint")
@@ -311,9 +357,15 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         help="Use BF16 autocast on Ampere+ or FP16 autocast on Turing; default is FP32",
     )
     parser.add_argument("--lora", action="store_true", help="Train LoRA adapters only")
+    parser.add_argument(
+        "--lora-experts", action="store_true", help="Also adapt routed MoE expert weights"
+    )
+    parser.add_argument(
+        "--lora-bf16-base", action="store_true", help="Load frozen base weights in BF16 with --fast"
+    )
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
-    parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument("--lora-dropout", type=float)
     parser.add_argument("--eval-steps", type=int, default=5)
     parser.add_argument(
         "--eval-size",
@@ -391,6 +443,12 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(
             "Training sizes/rates must be positive; save steps and weight decay nonnegative"
         )
+    if (args.lora_experts or args.lora_bf16_base) and not args.lora:
+        parser.error("--lora-experts and --lora-bf16-base require --lora")
+    if args.lora_dropout is None:
+        args.lora_dropout = 0.0 if args.lora_experts else 0.05
+    if args.lora_experts and args.lora_dropout != 0:
+        parser.error("PEFT requires --lora-dropout 0 for expert parameters")
     if args.lora and (
         args.lora_rank <= 0 or args.lora_alpha <= 0 or not 0 <= args.lora_dropout < 1
     ):

@@ -601,3 +601,99 @@ def test_hf_and_original_sft_run_in_parallel_and_match(tmp_path):
     torch.testing.assert_close(hf_loss, original_loss, rtol=1e-6, atol=1e-7)
     for original, hf in zip(original_model.parameters(), hf_model.parameters(), strict=True):
         torch.testing.assert_close(hf, original, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("hybrid", [False, True], ids=["qwen3_moe", "qwen3_5_moe"])
+@pytest.mark.parametrize("mode", ["full", "lora", "lora_experts"])
+def test_moe_replay_and_expert_gradients(hybrid, mode, tmp_path):
+    from minisgl.training import replay_trace
+    from peft import PeftModel
+    from transformers import (
+        Qwen3_5MoeForCausalLM,
+        Qwen3_5MoeTextConfig,
+        Qwen3MoeConfig,
+        Qwen3MoeForCausalLM,
+    )
+
+    dense = tiny_hybrid() if hybrid else tiny_model()
+    config_cls = Qwen3_5MoeTextConfig if hybrid else Qwen3MoeConfig
+    model_cls = Qwen3_5MoeForCausalLM if hybrid else Qwen3MoeForCausalLM
+    config = config_cls.from_dict(
+        dense.config.to_dict()
+        | {
+            "model_type": config_cls.model_type,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16,
+        }
+    )
+    config._attn_implementation = "eager"
+    model = model_cls(config).eval()
+    if hybrid:
+        with torch.no_grad():
+            model.model.layers[0].linear_attn.A_log.fill_(-1)
+    original = deepcopy(model)
+    with torch.no_grad():
+        expected = model(torch.arange(9)[None], use_cache=False).logits[0]
+        actual = replay_trace(model, causal_trace(9), hidden_only=False)
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+    if mode != "full":
+        model = sft_hf._apply_lora(
+            model,
+            SimpleNamespace(
+                lora_rank=2, lora_alpha=4, lora_dropout=0.0, lora_experts=mode == "lora_experts"
+            ),
+        )
+    model.train()
+    trace = mutation_trace()
+    targets = torch.arange(trace.num_tokens) % config.vocab_size
+    loss = compute_supervised_loss(model, trace, targets)
+    loss.backward()
+    grads = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+    assert grads and all(g.isfinite().all() for g in grads.values())
+    expert_grads = [g for n, g in grads.items() if ".experts." in n and g.abs().sum() > 0]
+    # Two packed projections per layer. At initialization only LoRA B has gradients.
+    expected_count = 0 if mode == "lora" else 2 * config.num_hidden_layers
+    assert len(expert_grads) == expected_count
+    if mode != "full":
+        assert all("lora_" in n for n in grads)
+        torch.optim.AdamW(model.parameters(), lr=1e-3).step()
+        model.eval().save_pretrained(tmp_path)
+        restored = PeftModel.from_pretrained(original, tmp_path).eval()
+        with torch.no_grad():
+            torch.testing.assert_close(replay_trace(model, trace), replay_trace(restored, trace))
+
+
+def test_load_correction_directory(tmp_path):
+    with pytest.raises(ValueError, match="No correction traces"):
+        sft_hf._load_training_data(tmp_path)
+    for k in (16, 0):
+        (tmp_path / f"0000-k{k:04d}.json").write_text(
+            json.dumps({"model": "teacher", "examples": [{"k_steps": k}]})
+        )
+    (tmp_path / ".unfinished.tmp").write_text("{")
+    data = sft_hf._load_training_data(tmp_path)
+    assert data == {"model": "teacher", "examples": [{"k_steps": 0}, {"k_steps": 16}]}
+    (tmp_path / "0001-k0000.json").write_text('{"model":"other","examples":[]}')
+    with pytest.raises(ValueError, match="Different teacher"):
+        sft_hf._load_training_data(tmp_path)
+
+
+def test_moe_lora_flags(monkeypatch, tmp_path):
+    received = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(sft_hf, "train", received.append)
+    sft_hf.main(["train", "--lora"])
+    assert received.pop().lora_dropout == 0.05
+    sft_hf.main(["train", "--lora", "--lora-experts"])
+    args = received.pop()
+    assert args.lora_dropout == 0
+    with pytest.raises(ValueError, match="requires Qwen3"):
+        sft_hf._apply_lora(tiny_model(), args)
+    with pytest.raises(SystemExit):
+        sft_hf.main(["train", "--lora-experts"])
+    with pytest.raises(SystemExit):
+        sft_hf.main(["train", "--lora", "--lora-experts", "--lora-dropout", "0.1"])

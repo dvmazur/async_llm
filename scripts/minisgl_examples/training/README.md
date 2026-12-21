@@ -31,6 +31,11 @@ report = isolated(demo.train_student, "Qwen/Qwen3-1.7B", example, "training_runs
 # Pass "training_runs/teacher.json" instead of example to train from disk.
 ```
 
+For the single-stream async-input mode, [corrections](corrections/README.md) mines a
+pinned sharded MATH dataset while injecting the second shard during generation. It
+reuses one inference engine and writes one file per task and K. Pass the resulting
+`traces/` directory or one JSON file to `sft_hf train --data`.
+
 Import `distillation.demo` for the other schedule. Its training output directory
 contains a `checkpoint/` subdirectory. `student.py` shares HF loading, optimization
 and reload checks; `process.isolated` releases model memory between stages.
@@ -201,7 +206,7 @@ The model comes from the data file. There is no separate training model flag.
 | `--gdn-segment-size` | `8` | Positive compact segment bound; `1` disables short-segment compaction. Larger values can save dense summaries but increase local triangular work and reconstruction. |
 | `--gdn-read-mode` | `expanded` | `expanded` reads compact segments token by token; `factorized` shortens read paths but adds factor caches and gathers. Speed and peak memory depend on layout. |
 | `--gdn-cache-reused` / `--no-gdn-cache-reused` | on | Cache heavily reused dense GDN transforms within each forward: less reconstruction, more memory. Separate from metadata plan caching. |
-| `--gdn-read-backend` | `torch` | `torch` or `triton`. Triton fuses CUDA forward reads, reducing launches and intermediate IO; adds first-use JIT cost. Summary construction and backward remain Torch. |
+| `--gdn-read-backend` | `torch` | `torch` or `triton`. Triton runs chunked GDN forward and backward kernels on CUDA with first-use JIT cost. |
 
 ### `minisgl_examples.training.sft_hf train`
 
@@ -224,9 +229,11 @@ the logits are not expected to match the teacher.
 | `--max-grad-norm` | `1.0` | Gradient clipping norm. |
 | `--fast` | off | Use mixed-precision autocast selected by GPU architecture: FP16 on Turing (7.5), BF16 on Ampere or newer; FP32 remains the default. Volta and Pascal are rejected. |
 | `--lora` | off | Freeze the base model and train PEFT LoRA adapters for every linear layer. The final checkpoint contains the adapter and its config. |
+| `--lora-experts` | off | With `--lora`, also train adapters on packed Qwen3 and Qwen3.5 MoE expert gate/up and down projections. PEFT requires zero dropout in this mode. |
+| `--lora-bf16-base` | off | With `--fast --lora`, load and reload frozen weights in BF16 on a supported GPU. Default storage is FP32. |
 | `--lora-rank` | `16` | LoRA adapter rank. |
 | `--lora-alpha` | `32` | LoRA scaling numerator. |
-| `--lora-dropout` | `0.05` | Dropout applied on LoRA branches. |
+| `--lora-dropout` | `0.05` | Dropout applied on LoRA branches. Defaults to zero with `--lora-experts`. |
 | `--eval-steps` | `5` | Trainer evaluation interval in optimizer updates. |
 | `--eval-size` | all examples | Evaluate a deterministic seeded subset without removing those examples from training. Useful when replay evaluation is expensive. |
 | `--save-steps` | `0` | Intermediate checkpoint interval; `0` disables intermediate checkpoints. The final checkpoint is always saved. |
