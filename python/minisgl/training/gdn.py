@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .trace import Trace
 
@@ -110,6 +111,7 @@ class GDNReplay:
     tape_dtype: torch.dtype | None = None
     precision: str = "auto"
     inverse_dtype: torch.dtype | None = None
+    heads_per_pass: int = 0
 
     @cached_property
     @torch.inference_mode(False)
@@ -314,6 +316,7 @@ class GDNReplay:
         tape_dtype: torch.dtype | None = None,
         precision: str = "auto",
         inverse_dtype: torch.dtype | None = None,
+        heads_per_pass: int = 0,
     ) -> GDNReplay:
         """Compile shared snapshot summaries and original convolution windows."""
         if read_backend not in {"torch", "triton"}:
@@ -476,6 +479,7 @@ class GDNReplay:
             tape_dtype,
             precision,
             inverse_dtype,
+            heads_per_pass,
         )
 
 
@@ -1007,6 +1011,70 @@ def _core_dtypes(
     return precision, resolved, inverse
 
 
+def _chunk_replay(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    replay: GDNReplay,
+    save: bool,
+) -> torch.Tensor:
+    from .gdn_kernel import PRECISIONS
+
+    dtype = torch.promote_types(torch.promote_types(query.dtype, key.dtype), value.dtype)
+    precision, tape, inverse = _core_dtypes(
+        replay.precision, replay.tape_dtype, replay.inverse_dtype, dtype
+    )
+    inputs = (x.float() for x in (query, key, value, alpha, beta))
+    return _Chunk.apply(*inputs, replay.chunk_plan, save, tape, inverse, PRECISIONS[precision])
+
+
+class _HeadPasses(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        replay: GDNReplay,
+        save: bool,
+    ) -> torch.Tensor:
+        inputs = (query, key, value, alpha, beta)
+        output = torch.empty_like(value, dtype=torch.float32)
+        for start in range(0, key.shape[1], replay.heads_per_pass):
+            heads = slice(start, start + replay.heads_per_pass)
+            output[:, heads] = _chunk_replay(*(x[:, heads] for x in inputs), replay, False)
+        if save:
+            ctx.save_for_backward(*inputs)
+            ctx.replay = replay
+        return output
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None]:
+        if torch.is_grad_enabled():
+            raise RuntimeError("GDN replay supports first-order gradients only")
+        replay: GDNReplay = ctx.replay
+        inputs = ctx.saved_tensors
+        grads = tuple(torch.empty_like(x) for x in inputs)
+        for start in range(0, grad_output.shape[1], replay.heads_per_pass):
+            heads = slice(start, start + replay.heads_per_pass)
+            leaves = tuple(x[:, heads].detach().requires_grad_() for x in inputs)
+            with torch.enable_grad(), torch.autocast(grad_output.device.type, enabled=False):
+                output = _chunk_replay(*leaves, replay, True)
+            parts = torch.autograd.grad(output, leaves, grad_output[:, heads])
+            del output
+            for grad, part in zip(grads, parts, strict=True):
+                grad[:, heads] = part
+            del parts
+        query, key, value, alpha, beta = grads
+        return query, key, value, alpha, beta, None, None
+
+
 def delta(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1020,6 +1088,7 @@ def delta(
     Torch composes DAG summaries: T dense summaries use O(T H d^2), vectors O(N D H d) at
     execution depth D, factorized reads add O(P H d) for P cached factor columns.
     Triton scans each block version in 64-token chunks and reads view prefixes per level.
+    With heads_per_pass it runs that many heads at a time and recomputes them in backward.
     On Triton an auto precision follows the q/k/v dtype and an unset tape follows the precision.
     """
     if replay.read_backend not in {"torch", "triton"}:
@@ -1032,6 +1101,10 @@ def delta(
     narrow = {replay.tape_dtype, replay.inverse_dtype} - {None, torch.float32}
     if narrow and replay.read_backend != "triton":
         raise ValueError("A float16 or bfloat16 GDN tape requires the triton read backend")
+    if replay.heads_per_pass < 0:
+        raise ValueError("GDN heads per pass must be nonnegative")
+    if replay.heads_per_pass and replay.read_backend != "triton":
+        raise ValueError("GDN heads per pass requires the triton read backend")
     if replay.precision not in {"auto", "default"}:
         if replay.read_backend != "triton":
             raise ValueError(
@@ -1041,19 +1114,14 @@ def delta(
 
         if replay.precision not in PRECISIONS:
             raise ValueError(f"GDN precision must be auto or among {sorted(PRECISIONS)}")
-    dtype = torch.promote_types(torch.promote_types(query.dtype, key.dtype), value.dtype)
     with torch.autocast(query.device.type, enabled=False):
-        inputs = tuple(x.float() for x in (query, key, value, alpha, beta))
-        query, key, value, alpha, beta = inputs
+        inputs = (query, key, value, alpha, beta)
         save = torch.is_grad_enabled() and any(x.requires_grad for x in inputs)
         if replay.read_backend == "triton":
-            from .gdn_kernel import PRECISIONS
-
-            precision, tape, inverse = _core_dtypes(
-                replay.precision, replay.tape_dtype, replay.inverse_dtype, dtype
-            )
-            plan, dots = replay.chunk_plan, PRECISIONS[precision]
-            return _Chunk.apply(query, key, value, alpha, beta, plan, save, tape, inverse, dots)
+            if replay.heads_per_pass:
+                return _HeadPasses.apply(*inputs, replay, save)
+            return _chunk_replay(*inputs, replay, save)
+        query, key, value, alpha, beta = (x.float() for x in inputs)
         query = query * torch.rsqrt(query.square().sum(-1, keepdim=True) + 1e-6)
         key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
         return _Delta.apply(query, key, value, alpha, beta, replay, save)
@@ -1073,6 +1141,30 @@ def chunk_delta(
     return delta(query, key, value, log_alpha.float().exp(), beta, replay)
 
 
+def _convolve(
+    raw: torch.Tensor, sources: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    padded = torch.cat((torch.zeros_like(raw[:1]), raw))
+    window = padded[sources + 1]
+    mixed = (window.float() * weight.float()).sum(1)
+    if bias is not None:
+        mixed = mixed + bias.float()
+    return F.silu(mixed).to(raw.dtype)
+
+
+def _convolve_passes(
+    raw: torch.Tensor,
+    sources: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    passes: int,
+) -> torch.Tensor:
+    biases = [None] * passes if bias is None else bias.tensor_split(passes)
+    parts = zip(raw.tensor_split(passes, 1), weight.tensor_split(passes, 1), biases, strict=True)
+    options = {"use_reentrant": False, "preserve_rng_state": False}
+    return torch.cat([checkpoint(_convolve, x, sources, w, b, **options) for x, w, b in parts], 1)
+
+
 def gdn_forward(
     module: torch.nn.Module, hidden_states: torch.Tensor, replay: GDNReplay
 ) -> torch.Tensor:
@@ -1080,13 +1172,12 @@ def gdn_forward(
         raise ValueError("GDN replay requires one packed sequence and SiLU activation")
     x = hidden_states[0]
     raw = module.in_proj_qkv(x)
-    padded = torch.cat((torch.zeros_like(raw[:1]), raw))
-    window = padded[replay.conv_sources + 1]
-    weight = module.conv1d.weight[:, 0].T
-    mixed = (window.float() * weight.float()).sum(1)
-    if module.conv1d.bias is not None:
-        mixed = mixed + module.conv1d.bias.float()
-    mixed = F.silu(mixed).to(raw.dtype)
+    convolution = raw, replay.conv_sources, module.conv1d.weight[:, 0].T, module.conv1d.bias
+    if replay.heads_per_pass:
+        passes = -(-module.num_v_heads // replay.heads_per_pass)
+        mixed = _convolve_passes(*convolution, passes)
+    else:
+        mixed = _convolve(*convolution)
     q, k, v = mixed.split((module.key_dim, module.key_dim, module.value_dim), dim=-1)
     q = q.view(len(x), module.num_k_heads, module.head_k_dim)
     k = k.view_as(q)
