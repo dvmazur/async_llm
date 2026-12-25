@@ -5,9 +5,27 @@ layers and forwards without retaining activations or model weights.
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import torch
+
+from minisgl.training.trace import Trace
+
+_Position = int | tuple[int, int, int]
+
+
+class _Read(NamedTuple):
+    query: int
+    start: int
+    end: int
+    position: _Position
+
+
+class PackedVersion(NamedTuple):
+    """CPU offsets for looking up a recorded block version in the packed tensors."""
+
+    first_query: int  # Reads of this version are packed in encounter order.
+    key_offset: int  # Add to a block-local token index to obtain its packed K row.
 
 
 @dataclass(frozen=True)
@@ -26,10 +44,11 @@ class FlashAttentionPlan:
     merge_indices: torch.Tensor
     num_queries: int
     mask_kind: Literal["full", "causal", "custom"]
+    versions: dict[int, PackedVersion]
 
 
 @torch.inference_mode(False)
-def build_flash_attention_plan(replay, device) -> FlashAttentionPlan:
+def build_flash_attention_plan(replay: Trace, device: torch.device | str) -> FlashAttentionPlan:
     """Return packed FA tasks and CSR indices for merging their query outputs.
 
     Query/key indices address the same packed token order as ``replay.reads``.
@@ -41,22 +60,28 @@ def build_flash_attention_plan(replay, device) -> FlashAttentionPlan:
     replay._prepare()
     device = torch.device(device)
     num_queries = len(replay.reads)
-    merge_rows = [[] for _ in range(num_queries)]
+    merge_rows: list[list[int]] = [[] for _ in range(num_queries)]
     rope_positions = None if replay.rope_positions is None else replay.rope_positions.detach().cpu()
-    grouped = {}
-    for row, reads in enumerate(replay.reads):
-        for version, left, right, position in reads:
+    grouped: dict[int, list[_Read]] = {}
+    for row, view in enumerate(replay.reads):
+        for version, left, right, query_position in view:
             if left < 0 or right <= left:
                 raise ValueError("Flash attention reads must have a nonempty key range")
-            grouped.setdefault(version, []).append((row, left, right, position))
+            grouped.setdefault(version, []).append(_Read(row, left, right, query_position))
 
-    q_indices, q_positions, q_starts, q_ends = [], [], [], []
-    k_indices, k_positions = [], []
+    q_indices: list[int] = []
+    q_positions: list[_Position] = []
+    q_starts: list[int] = []
+    q_ends: list[int] = []
+    k_indices: list[int] = []
+    k_positions: list[int | list[int]] = []
     cu_q, cu_k = [0], [0]
+    versions: dict[int, PackedVersion] = {}
     max_q = max_k = 0
     all_sequences_full, all_sequences_causal = True, True
     for version, reads in grouped.items():
-        left, right = min(read[1] for read in reads), max(read[2] for read in reads)
+        left, right = min(read.start for read in reads), max(read.end for read in reads)
+        versions[version] = PackedVersion(len(q_indices), len(k_indices) - left)
         query_count, key_count = len(reads), right - left
         for local_row, (row, start, end, position) in enumerate(reads):
             merge_rows[row].append(len(q_indices))
@@ -115,4 +140,5 @@ def build_flash_attention_plan(replay, device) -> FlashAttentionPlan:
         merge_indices=torch.tensor(merge_indices, dtype=torch.int32, device=device),
         num_queries=num_queries,
         mask_kind=mask_kind,
+        versions=versions,
     )
