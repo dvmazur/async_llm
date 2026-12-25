@@ -9,7 +9,8 @@ from pathlib import Path
 
 import torch
 from minisgl.training import RecordedAsyncLLM, Trace
-from minisgl.training.trace import _gdn_tape_dtypes, _validate_replay_options
+from minisgl.training.gdn import _core_dtypes
+from minisgl.training.trace import _validate_replay_options
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -262,10 +263,18 @@ def _checkpoint_gdn_layers(model: torch.nn.Module, every: int) -> None:
             gdn += 1
 
 
-def _report_gdn_tape(gdn_tape_dtype: str, gdn_precision: str) -> None:
-    if gdn_tape_dtype == "auto":
-        tape = _gdn_tape_dtypes(gdn_tape_dtype, gdn_precision)[0]
-        print(f"GDN tape dtype: auto -> {tape} for {gdn_precision} precision", flush=True)
+def _report_gdn_core(
+    gdn_read_backend: str, gdn_tape_dtype: str, gdn_precision: str, inputs: torch.dtype
+) -> None:
+    if gdn_read_backend != "triton" or "auto" not in {gdn_tape_dtype, gdn_precision}:
+        return
+    tape = None if gdn_tape_dtype == "auto" else getattr(torch, gdn_tape_dtype)
+    precision, *dtypes = _core_dtypes(gdn_precision, tape, None, inputs)
+    source, tape_name, inverse = (str(x).removeprefix("torch.") for x in (inputs, *dtypes))
+    print(
+        f"GDN core for {source} inputs: precision {precision}, tape {tape_name}, inverse {inverse}",
+        flush=True,
+    )
 
 
 def train(args: argparse.Namespace) -> None:
@@ -296,7 +305,7 @@ def train(args: argparse.Namespace) -> None:
         gdn_tape_dtype,
         gdn_precision,
     )
-    _report_gdn_tape(gdn_tape_dtype, gdn_precision)
+    _report_gdn_core(gdn_read_backend, gdn_tape_dtype, gdn_precision, torch.float32)
     data = json.loads(args.data.read_text())
     examples = []
     for example in data["examples"]:
@@ -500,16 +509,18 @@ def main() -> None:
         "--gdn-tape-dtype",
         choices=("auto", "float32", "float16", "bfloat16"),
         default=Trace.gdn_tape_dtype,
-        help="Dtype of GDN core tensors saved for backward: auto follows --gdn-precision "
-        "(float32 for default, float16 for tf32 and mixed, bfloat16 for bf16); explicit float16 "
-        "and bfloat16 need the Triton backend",
+        help="Dtype of GDN core tensors saved for backward: auto follows the resolved "
+        "--gdn-precision (float32 for default, float16 for tf32, fp16 and mixed, bfloat16 for "
+        "bf16); explicit float16 and bfloat16 need the Triton backend",
     )
     training.add_argument(
         "--gdn-precision",
-        choices=("default", "tf32", "bf16", "mixed"),
+        choices=("auto", "default", "tf32", "bf16", "fp16", "mixed"),
         default=Trace.gdn_precision,
-        help="GDN core dot precision: default (FP32-accurate), single-pass tf32 or bf16, or mixed "
-        "(default forward, tf32 backward); all but default need the Triton backend",
+        help="GDN core dot precision: auto follows the GDN input dtype on the Triton backend "
+        "(default for FP32, bf16 for BF16, fp16 for FP16 inputs); default (FP32-accurate), "
+        "single-pass tf32, bf16 or fp16, or mixed (default forward, tf32 backward); all but auto "
+        "and default need the Triton backend",
     )
     args = parser.parse_args()
     if torch.cuda.device_count() != 1:
@@ -539,9 +550,11 @@ def main() -> None:
     if args.command == "train" and args.gdn_tape_dtype in {"float16", "bfloat16"}:
         if args.gdn_read_backend != "triton":
             parser.error("--gdn-tape-dtype float16 or bfloat16 needs --gdn-read-backend triton")
-    if args.command == "train" and args.gdn_precision != "default":
+    if args.command == "train" and args.gdn_precision not in {"auto", "default"}:
         if args.gdn_read_backend != "triton":
-            parser.error("--gdn-precision other than default needs --gdn-read-backend triton")
+            parser.error(
+                "--gdn-precision other than auto or default needs --gdn-read-backend triton"
+            )
     torch.manual_seed(args.seed)
     if args.command == "mine":
         asyncio.run(mine(args))

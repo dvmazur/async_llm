@@ -11,7 +11,7 @@ import torch
 
 from .attention import replay_self_attention
 from .gdn import replay_gdn
-from .trace import Trace, _gdn_tape_dtypes
+from .trace import Trace
 
 if TYPE_CHECKING:
     from minisgl.engine import Engine
@@ -75,7 +75,6 @@ def _forward(
             trace.gdn_precision,
         )
         if key not in trace._gdn:
-            tape, inverse = _gdn_tape_dtypes(key[6], key[7])
             trace._gdn[key] = GDNReplay.from_trace(
                 trace,
                 trace.order,
@@ -85,9 +84,8 @@ def _forward(
                 read_mode=key[3],
                 cache_reused=key[4],
                 read_backend=key[5],
-                tape_dtype=getattr(torch, tape),
+                tape_dtype=None if key[6] == "auto" else getattr(torch, key[6]),
                 precision=key[7],
-                inverse_dtype=getattr(torch, inverse),
             )
         kwargs["gdn_replay"] = trace._gdn[key]
     for layer in backbone.layers:

@@ -173,6 +173,7 @@ PRECISIONS: dict[str, dict[str, str]] = {
     "default": {},
     "tf32": dict.fromkeys(ROLES, "tf32"),
     "bf16": dict.fromkeys(ROLES, "bf16"),
+    "fp16": dict.fromkeys(ROLES, "fp16"),
     "mixed": dict.fromkeys(
         (
             "rescan",
@@ -221,6 +222,8 @@ def _tf32(x):
 def _mm(a, b, PRECISION: tl.constexpr):
     if PRECISION == "bf16":
         product = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
+    elif PRECISION == "fp16":
+        product = tl.dot(a.to(tl.float16), b.to(tl.float16))
     elif PRECISION == "tf32":
         product = tl.dot(_tf32(a), _tf32(b), input_precision="tf32")
     else:
@@ -795,7 +798,7 @@ def chunk_scan(
     state = key.new_empty(chunks, heads, width, columns, dtype=tape)
     new = key.new_empty(slots, heads, columns, dtype=tape)
     narrow = any(x.dtype != torch.float32 for x in (key, w, u))
-    if narrow and dots and dots.get("states", "").startswith("bf16"):
+    if narrow and dots and dots.get("states", "").startswith(("bf16", "fp16")):
         dots = {**dots, "states": "tf32"}
     with torch.cuda.device(key.device):
         _chunk_states[(len(bounds) - 1, heads, tr.cdiv(columns, COLUMNS))](

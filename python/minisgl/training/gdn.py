@@ -107,9 +107,9 @@ class GDNReplay:
     views: tuple = ()
     homes: tuple = ()
     versions: tuple = ()
-    tape_dtype: torch.dtype = torch.float32
-    precision: str = "default"
-    inverse_dtype: torch.dtype = torch.float32
+    tape_dtype: torch.dtype | None = None
+    precision: str = "auto"
+    inverse_dtype: torch.dtype | None = None
 
     @cached_property
     @torch.inference_mode(False)
@@ -311,9 +311,9 @@ class GDNReplay:
         read_mode: str = "expanded",
         cache_reused: bool = True,
         read_backend: str = "torch",
-        tape_dtype: torch.dtype = torch.float32,
-        precision: str = "default",
-        inverse_dtype: torch.dtype = torch.float32,
+        tape_dtype: torch.dtype | None = None,
+        precision: str = "auto",
+        inverse_dtype: torch.dtype | None = None,
     ) -> GDNReplay:
         """Compile shared snapshot summaries and original convolution windows."""
         if read_backend not in {"torch", "triton"}:
@@ -984,6 +984,29 @@ class _Chunk(torch.autograd.Function):
         )
 
 
+_TAPES = {
+    "default": torch.float32,
+    "tf32": torch.float16,
+    "mixed": torch.float16,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
+_INPUT_PRECISIONS = {torch.bfloat16: "bf16", torch.float16: "fp16"}
+
+
+def _core_dtypes(
+    precision: str, tape: torch.dtype | None, inverse: torch.dtype | None, inputs: torch.dtype
+) -> tuple[str, torch.dtype, torch.dtype]:
+    if precision == "auto":
+        precision = _INPUT_PRECISIONS.get(inputs, "default")
+    resolved = _TAPES.get(precision, torch.float32) if tape is None else tape
+    if inverse is None:
+        inverse = resolved if tape is None else torch.float32
+    if inverse not in {torch.float32, resolved}:
+        raise ValueError("GDN inverse dtype must be float32 or the tape dtype")
+    return precision, resolved, inverse
+
+
 def delta(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -997,24 +1020,28 @@ def delta(
     Torch composes DAG summaries: T dense summaries use O(T H d^2), vectors O(N D H d) at
     execution depth D, factorized reads add O(P H d) for P cached factor columns.
     Triton scans each block version in 64-token chunks and reads view prefixes per level.
+    On Triton an auto precision follows the q/k/v dtype and an unset tape follows the precision.
     """
     if replay.read_backend not in {"torch", "triton"}:
         raise ValueError("Read backend must be torch or triton")
     if replay.read_backend == "triton" and not query.is_cuda:
         raise ValueError("Triton GDN reads require CUDA FP32 inputs")
-    if replay.tape_dtype not in {torch.float32, torch.float16, torch.bfloat16}:
-        raise ValueError("GDN tape dtype must be float32, float16 or bfloat16")
-    if replay.inverse_dtype not in {torch.float32, replay.tape_dtype}:
-        raise ValueError("GDN inverse dtype must be float32 or the tape dtype")
-    if replay.tape_dtype != torch.float32 and replay.read_backend != "triton":
+    tapes = {None, torch.float32, torch.float16, torch.bfloat16}
+    if replay.tape_dtype not in tapes or replay.inverse_dtype not in tapes:
+        raise ValueError("GDN tape and inverse dtypes must be None, float32, float16 or bfloat16")
+    narrow = {replay.tape_dtype, replay.inverse_dtype} - {None, torch.float32}
+    if narrow and replay.read_backend != "triton":
         raise ValueError("A float16 or bfloat16 GDN tape requires the triton read backend")
-    if replay.precision != "default":
+    if replay.precision not in {"auto", "default"}:
         if replay.read_backend != "triton":
-            raise ValueError("GDN precision other than default requires the triton read backend")
+            raise ValueError(
+                "GDN precision other than auto or default requires the triton read backend"
+            )
         from .gdn_kernel import PRECISIONS
 
         if replay.precision not in PRECISIONS:
-            raise ValueError(f"GDN precision must be among {sorted(PRECISIONS)}")
+            raise ValueError(f"GDN precision must be auto or among {sorted(PRECISIONS)}")
+    dtype = torch.promote_types(torch.promote_types(query.dtype, key.dtype), value.dtype)
     with torch.autocast(query.device.type, enabled=False):
         inputs = tuple(x.float() for x in (query, key, value, alpha, beta))
         query, key, value, alpha, beta = inputs
@@ -1022,9 +1049,11 @@ def delta(
         if replay.read_backend == "triton":
             from .gdn_kernel import PRECISIONS
 
-            plan, dots = replay.chunk_plan, PRECISIONS[replay.precision]
-            tapes = replay.tape_dtype, replay.inverse_dtype
-            return _Chunk.apply(query, key, value, alpha, beta, plan, save, *tapes, dots)
+            precision, tape, inverse = _core_dtypes(
+                replay.precision, replay.tape_dtype, replay.inverse_dtype, dtype
+            )
+            plan, dots = replay.chunk_plan, PRECISIONS[precision]
+            return _Chunk.apply(query, key, value, alpha, beta, plan, save, tape, inverse, dots)
         query = query * torch.rsqrt(query.square().sum(-1, keepdim=True) + 1e-6)
         key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
         return _Delta.apply(query, key, value, alpha, beta, replay, save)
