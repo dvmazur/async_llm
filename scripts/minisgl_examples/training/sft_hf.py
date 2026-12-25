@@ -24,7 +24,7 @@ from transformers import (
 )
 
 from minisgl_examples.training.loss import evaluate
-from minisgl_examples.training.sft import mine
+from minisgl_examples.training.sft import _report_gdn_core, mine
 from minisgl_examples.training.trainer_hf import (
     TraceDataCollator,
     TraceDataset,
@@ -42,6 +42,8 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         "gdn_read_mode": args.gdn_read_mode,
         "gdn_cache_reused": args.gdn_cache_reused,
         "gdn_read_backend": args.gdn_read_backend,
+        "gdn_tape_dtype": getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype),
+        "gdn_precision": getattr(args, "gdn_precision", Trace.gdn_precision),
     }
     _validate_replay_options(
         options["query_chunk_size"],
@@ -49,6 +51,8 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         options["gdn_read_mode"],
         options["gdn_read_backend"],
         options["attention_backend"],
+        options["gdn_tape_dtype"],
+        options["gdn_precision"],
     )
     return options
 
@@ -147,6 +151,12 @@ def train(args: argparse.Namespace) -> None:
     processor_factory = AutoProcessor if multimodal else AutoTokenizer
     processor = processor_factory.from_pretrained(model_name, **revision_args)
     precision_args, precision = _precision(args.fast)
+    _report_gdn_core(
+        trace_options["gdn_read_backend"],
+        trace_options["gdn_tape_dtype"],
+        trace_options["gdn_precision"],
+        {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision],
+    )
 
     save_strategy = "no" if args.save_steps == 0 else "steps"
     accumulation_steps = args.gradient_accumulation_steps or math.ceil(
@@ -351,6 +361,23 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gdn-read-backend", choices=("torch", "triton"), default=Trace.gdn_read_backend
     )
+    parser.add_argument(
+        "--gdn-tape-dtype",
+        choices=("auto", "float32", "float16", "bfloat16"),
+        default=Trace.gdn_tape_dtype,
+        help="Dtype of GDN core tensors saved for backward: auto follows the resolved "
+        "--gdn-precision (float32 for default, float16 for tf32, fp16 and mixed, bfloat16 for "
+        "bf16); explicit float16 and bfloat16 need the Triton backend",
+    )
+    parser.add_argument(
+        "--gdn-precision",
+        choices=("auto", "default", "tf32", "bf16", "fp16", "mixed"),
+        default=Trace.gdn_precision,
+        help="GDN core dot precision: auto follows the GDN input dtype on the Triton backend "
+        "(default for FP32, bf16 for BF16, fp16 for FP16 inputs); default (FP32-accurate), "
+        "single-pass tf32, bf16 or fp16, or mixed (default forward, tf32 backward); all but auto "
+        "and default need the Triton backend",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -395,6 +422,10 @@ def main(argv: list[str] | None = None) -> None:
         args.lora_rank <= 0 or args.lora_alpha <= 0 or not 0 <= args.lora_dropout < 1
     ):
         parser.error("LoRA rank/alpha must be positive and dropout must be in [0, 1)")
+    if args.gdn_tape_dtype in {"float16", "bfloat16"} and args.gdn_read_backend != "triton":
+        parser.error("--gdn-tape-dtype float16 or bfloat16 needs --gdn-read-backend triton")
+    if args.gdn_precision not in {"auto", "default"} and args.gdn_read_backend != "triton":
+        parser.error("--gdn-precision other than auto or default needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     train(args)
 
