@@ -10,6 +10,8 @@ def rotate(
     positions: torch.Tensor,
     inv_freq: torch.Tensor,
     mrope_section: Sequence[int] | None = None,
+    *,
+    native_precision: bool = False,
 ) -> torch.Tensor:
     """Apply partial RoPE, with functional axis selection for compiled mRoPE."""
     if positions.ndim == 2:
@@ -30,7 +32,10 @@ def rotate(
         angles = positions.float()[:, None] * inv_freq.float()[None, :]
     cos, sin = angles.cos()[:, None, :], angles.sin()[:, None, :]
     width = 2 * inv_freq.numel()
-    left, right = x[..., :width].float().chunk(2, dim=-1)
+    # Qwen4 rounds the rotary factors and both products to the input dtype.
+    if native_precision:
+        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+    left, right = x[..., :width].to(cos.dtype).chunk(2, dim=-1)
     rotated = torch.cat((left * cos - right * sin, right * cos + left * sin), -1)
     return torch.cat((rotated.to(x.dtype), x[..., width:]), -1)
 
@@ -40,10 +45,10 @@ class MropeLayout:
 
     def __init__(self, trace: Trace) -> None:
         self.batches = {batch.step: batch for batch in trace.batches}
-        self.spans = {}
-        self.keys = []
-        self.queries = []
-        self.copy_offsets = []
+        self.spans: dict[int, int] = {}
+        self.keys: list[list[int]] = []
+        self.queries: list[list[tuple[int, int, int]]] = []
+        self.copy_offsets: list[list[int]] = []
 
     def replace(self, block: int, refs: Sequence[tuple[int, int]] = ()) -> None:
         offsets, span = [], 0

@@ -48,6 +48,50 @@ format-v1 JSON, and `BlockUpdate.sources` are no longer supported. Record throug
 `refs`, including `refs=()` for a clear. `trace.tokens` is a derived view for
 replay and inspection, not a serialized field.
 
+## Qwen4 QSA layer replay on Hopper
+
+The standalone layer entry point takes the BF16 input of one Hugging Face
+Qwen4 `self_attn` after residual mixing. Input and output have shape
+`[trace.num_tokens, hidden_size]` in `trace.order`. Full-model `replay_trace`
+still supports the model families listed above.
+
+```python
+from minisgl.training.attention.qsa import build_qsa_replay_plan
+from minisgl.training.attention.qsa_layer import replay_qsa
+
+plan = build_qsa_replay_plan(trace.to(x.device))
+y = replay_qsa(
+    layer.self_attn, x, plan, rotary.inv_freq,
+    mrope_section=getattr(rotary, "mrope_section", None),
+    index_backend="cudnn", checkpointing=True,
+)
+y.backward(dy)
+```
+
+The indexer selects complete four-token groups across each ordered view.
+The partial final group is always visible. FA4 skips empty tiles and applies
+an exact mask to partially selected ones. Each read uses its own rotary
+coordinates. The existing LSE merge normalizes all reads jointly and
+propagates gradients through their log normalizers. Gradients reach the
+input, Q/K/V and output projections, gate and norms. The discrete indexer
+is frozen. Checkpointing reuses the selection during recomputation.
+
+The default `cudnn` indexer requires a cuDNN Frontend build exposing
+`cudnn.QSA.selection.qsa_select_forward`. Many short reads are packed
+as separate documents and share a final top-k per query. The `torch`
+reference uses FP32 query rotation and scoring. cuDNN rounds the rotated
+queries to BF16, which can change the selected groups near the cutoff.
+Pass fixed `groups` (int32 logical IDs, -1 padding) to compare attention
+backends on identical selections.
+
+The tested QSA geometry is Hopper SM90, BF16, 16 Q / 2 KV heads of width
+256 and zero dropout. Block lists require `flash-attn-4==4.0.0b37`.
+Tests used PyTorch 2.13, Triton 3.7, CuTe DSL 4.8 and the upstream
+[cuDNN QSA selector](https://github.com/NVIDIA/cudnn-frontend/commit/6796cff7b9f99df932b235c5fa08aea6fe25b371).
+The byte mask is chunked to 1 GiB per call. Without checkpointing autograd
+retains all chunks until backward. The [microbenchmark](../../../benchmark/offline/bench_qsa_replay.py)
+times the indexer, the rest of forward and backward separately after warmup.
+
 ## Full attention backends
 
 Select a backend with `trace.to(device, attention_backend=...)`:
