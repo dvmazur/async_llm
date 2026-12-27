@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from common import DATA_SHA, POSITIONS, PROTOCOL, TEACHER_ID, TEACHER_REV, catalog, digest
+from minisgl_examples.training.image_steering import pause
 from upstream_score import boxed, equivalent
 
 
@@ -51,7 +52,7 @@ def aligned(row):
     return offset
 
 
-def eligible(row, task, idx, aliases):
+def eligible(row, task, idx, aliases, *, use_pause=False):
     k = row["config"]["k_steps"]
     name = str(row["model"])
     model_id = row.get("model_id")
@@ -68,7 +69,8 @@ def eligible(row, task, idx, aliases):
         raise ValueError("Wrong recorded teacher revision")
     if (
         row["dataset_sha256"] != DATA_SHA
-        or row["protocol"] != PROTOCOL
+        or row["protocol"] != (pause.PROTOCOL if use_pause else PROTOCOL)
+        or row["config"].get("pause", False) is not use_pause
         or row["id"] != task["id"]
         or row["idx"] != idx
         or row["sample_seed"] != 42 + idx
@@ -79,6 +81,13 @@ def eligible(row, task, idx, aliases):
         )
     ):
         raise ValueError("Dataset, protocol, seed, labels or identity mismatch")
+    if use_pause:
+        answer = pause.prediction(row)
+        if row["stop_reason"] == "writer_limit":
+            return "writer_limit"
+        if not equivalent(answer, task["answer_after"], task["choices"]):
+            return "wrong_or_missing_answer"
+        return "eligible"
     if row["hit_eos"] is not True:
         return "no_writer_eos"
     events = [e["thinker_tokens"] for e in row["events"] if e["event"] == "image_replaced"]
@@ -143,7 +152,12 @@ def prepare(args):
     tasks, fixed = catalog()
     table = {r["id"]: (i, r) for i, r in enumerate(tasks)}
     held = set(fixed)
+    use_pause = getattr(args, "pause", False)
     positions = [k for k in POSITIONS if k or args.include_k0]
+    if getattr(args, "positions", None):
+        if not use_pause or not args.all_successful or args.include_k0:
+            raise ValueError("--positions requires --pause --all-successful without --include-k0")
+        positions = sorted(set(args.positions))
     paths = set()
     for root in args.traces:
         if not root.is_dir():
@@ -173,7 +187,7 @@ def prepare(args):
                 if seen[key] != sha:
                     conflicts.add(key)
                 continue
-            status = eligible(row, task, idx, args.teacher_alias)
+            status = eligible(row, task, idx, args.teacher_alias, use_pause=use_pause)
             seen[key] = sha
             counts[k][status] += 1
             if status == "eligible" and k in positions:
@@ -200,7 +214,10 @@ def prepare(args):
     if all_successful:
         chosen = sorted(candidates.values(), key=lambda r: (r["k"], r["id"]))
         if {r["k"] for r in chosen} != set(positions):
-            raise ValueError("Each requested K needs at least one successful trace")
+            raise ValueError(
+                f"Each requested K needs at least one successful trace. Counts: {dict(counts)}. "
+                f"First invalid file: {skipped[:1]}"
+            )
     else:
         chosen = balanced(positive, POSITIONS[1:], args.seed)
     if args.include_k0 and not all_successful:
@@ -219,7 +236,7 @@ def prepare(args):
         teacher_revision=TEACHER_REV,
         created_utc=datetime.now(timezone.utc).isoformat(),
         dataset_sha256=DATA_SHA,
-        protocol=PROTOCOL,
+        protocol=pause.PROTOCOL if use_pause else PROTOCOL,
         seed=args.seed,
         positions=positions,
         heldout_ids=fixed,
@@ -244,6 +261,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--teacher-alias", action="append", default=[])
     parser.add_argument("--include-k0", action="store_true")
+    parser.add_argument("--pause", action="store_true", help="Accept only verified PAUSE traces")
+    parser.add_argument("--positions", type=int, choices=POSITIONS[1:], nargs="+",
+                        help="Restrict --pause --all-successful to specific positive K values")
     parser.add_argument(
         "--all-successful", action="store_true", help="Keep all eligible traces without K quotas"
     )

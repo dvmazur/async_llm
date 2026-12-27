@@ -19,6 +19,7 @@ from common import (
     digest,
     snapshot_model,
 )
+from minisgl_examples.training.image_steering import pause
 
 
 @dataclass
@@ -39,10 +40,17 @@ def load_manifest(path):
     tasks, fixed = catalog()
     ks = m["positions"]
     selection = m.get("selection", "balanced")
+    pause_subset = (
+        m.get("protocol") == pause.PROTOCOL
+        and selection == "all_successful"
+        and bool(ks)
+        and ks == sorted(set(ks))
+        and set(ks) <= set(POSITIONS[1:])
+    )
     if (
         m["dataset_sha256"] != DATA_SHA
         or m["heldout_ids"] != fixed
-        or tuple(ks) not in (POSITIONS, POSITIONS[1:])
+        or (not pause_subset and tuple(ks) not in (POSITIONS, POSITIONS[1:]))
         or selection not in {"balanced", "all_successful"}
         or (selection == "balanced" and m["per_k"] < 1)
     ):

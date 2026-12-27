@@ -7,10 +7,11 @@ import json
 from pathlib import Path
 
 from common import POSITIONS, REVISIONS, catalog, snapshot_model
+from minisgl_examples.training.image_steering import pause
 from upstream_score import boxed, equivalent
 
 
-def summarize(output, fixed, ks):
+def summarize(output, fixed, ks, *, use_pause=False):
     summary = {}
     for k in ks:
         files = [output / f"k_{k}" / f"{sid}.json" for sid in fixed]
@@ -23,6 +24,8 @@ def summarize(output, fixed, ks):
             delivered_matches_before=0,
             eos=0,
         )
+        if use_pause:
+            stats.update(paused=0, answered_after=0, post_box=0)
         for sid, p in zip(fixed, files):
             if not p.exists():
                 continue
@@ -30,7 +33,15 @@ def summarize(output, fixed, ks):
             if r["id"] != sid or r["config"]["k_steps"] != k:
                 raise ValueError(f"Unexpected result at {p}")
             lab = r["labels"]
-            prediction = boxed(r["generated_text"])
+            if use_pause:
+                prediction = pause.prediction(r)
+                stats["paused"] += any(e["event"] == "writer_paused" for e in r["events"])
+                stats["answered_after"] += prediction is not None
+                stats["post_box"] += r["stop_reason"] == "post_box"
+            else:
+                if r["config"].get("pause") or r.get("protocol") == pause.PROTOCOL:
+                    raise ValueError(f"Unexpected PAUSE result at {p}")
+                prediction = boxed(r["generated_text"])
             ok = equivalent(prediction, lab["answer_after"], lab["choices"])
             delivered = r["final_image"] == "after"
             stats["completed"] += 1
@@ -51,7 +62,7 @@ def summarize(output, fixed, ks):
 
 
 def run(args):
-    from evaluator import rollout
+    from minisgl_examples.training.image_steering import rollout
 
     tasks, fixed = catalog()
     if args.checkpoint:
@@ -87,6 +98,7 @@ def run(args):
             "--distributed-port",
             str(args.port),
             "--unrecorded",
+            *(["--pause"] if getattr(args, "pause", False) else []),
         ]
     )
     ids = rollout.sample_ids(a)
@@ -98,10 +110,12 @@ def run(args):
         size=args.size,
         revision=REVISIONS[args.size],
         dataset_sha256=rollout.DATASET_SHA256,
-        protocol=rollout.PROTOCOL,
+        protocol=pause.PROTOCOL if a.pause else rollout.PROTOCOL,
         seed=a.seed,
         budget=a.budget,
     )
+    if a.pause:
+        config["pause"] = True
     config_path = args.out / "run.json"
     if config_path.exists():
         if json.loads(config_path.read_bytes()) != config:
@@ -122,7 +136,7 @@ def run(args):
     if jobs:
         asyncio.run(rollout.run_jobs(a, ids, iter(jobs)))
     completed_ks = [k for k in POSITIONS if (args.out / f"k_{k}").is_dir()]
-    summary = summarize(args.out, fixed, completed_ks)
+    summary = summarize(args.out, fixed, completed_ks, use_pause=a.pause)
     print(json.dumps(summary, indent=2))
     if any(summary[k]["completed"] != 50 for k in args.positions):
         raise RuntimeError("Incomplete fixed50 evaluation")
@@ -132,6 +146,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--size", choices=REVISIONS, required=True)
     p.add_argument("--checkpoint", type=Path)
+    p.add_argument("--pause", action="store_true", help="Pause early writers and score only complete answers after correction")
     p.add_argument("--dataset", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--port", type=int, default=24940)

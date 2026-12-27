@@ -33,3 +33,9 @@ Teacher replay exceeded the 0.1-nat log-probability tolerance on 5 of 776 rows.
 
 For standalone LoRA-SFT on saved teacher traces, see
 [steering_sft](../../../../../steering_sft/README.md).
+
+The optional `--pause` flag for recorded and unrecorded rollouts keeps Thinker
+running when Writer finishes early. For pinned teacher collection, training
+manifests and fixed50 evaluation, use the [PAUSE commands](../../../../../steering_sft/README.md#optional-pause-collection-and-evaluation)
+in the handoff package. The low-level rollout command runs the specified row
+range verbatim, including any held-out rows.
