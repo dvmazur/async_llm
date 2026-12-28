@@ -13,6 +13,7 @@ from PIL import Image
 
 @pytest.fixture
 def hf_sample(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATASET", raising=False)
     images = {}
     for side, color in (("before", "red"), ("after", "blue")):
         stream = BytesIO()
@@ -76,6 +77,20 @@ def test_corrupt_download_is_rejected(hf_sample):
     path.write_bytes(b"corrupt download")
     with pytest.raises(ValueError, match="dataset SHA256 mismatch"):
         dataset.load_sample()
+
+
+def test_collection_prefers_cli_dataset_then_environment_then_hub(hf_sample, monkeypatch, tmp_path):
+    _, pinned, calls, _ = hf_sample
+    override = tmp_path / "local.parquet"
+    override.touch()
+    monkeypatch.setenv("DATASET", str(override))
+    assert dataset.dataset_path(pinned) == pinned
+    assert dataset.dataset_path() == override
+    assert not calls
+
+    monkeypatch.delenv("DATASET")
+    assert dataset.dataset_path() == pinned
+    assert calls[0]["revision"] == dataset.DATASET_REVISION
 
 
 def test_corrupt_image_is_rejected(hf_sample):
