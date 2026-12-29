@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -13,20 +14,27 @@ DATASET_SHA256 = "18125e129d92e04f459a9ee02cb6282c3372e3953a213c983026c7dadbe82a
 SAMPLE_ID = "0f6c4193c4c4860c"
 
 
-@lru_cache(maxsize=1)
-def load_sample():
-    """Download to the HF cache and read only the selected record into Python."""
-    import pyarrow.parquet as pq
-    from huggingface_hub import hf_hub_download
+def dataset_path(local_path=None):
+    """Use an explicit Parquet, DATASET, or the pinned file in the Hub cache."""
+    path = local_path or os.environ.get("DATASET")
+    if not path:
+        from huggingface_hub import hf_hub_download
 
-    path = Path(
-        hf_hub_download(
+        path = hf_hub_download(
             repo_id=DATASET_REPO,
             repo_type="dataset",
             filename=DATASET_FILE,
             revision=DATASET_REVISION,
         )
-    )
+    return Path(path).expanduser().resolve(strict=True)
+
+
+@lru_cache(maxsize=1)
+def load_sample():
+    """Read only the selected record into Python."""
+    import pyarrow.parquet as pq
+
+    path = dataset_path()
     with path.open("rb") as stream:
         digest = hashlib.sha256()
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
