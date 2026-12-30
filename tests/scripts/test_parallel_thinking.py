@@ -219,3 +219,84 @@ def test_refactored_prompt_and_step_boundaries_are_preserved():
     assert formatting.is_end_of_step([1])
     assert not formatting.is_end_of_step([2]) and not formatting.is_end_of_step([3])
     assert formatting.get_final_answer(r"\boxed{12} then \boxed{bad}") == 12
+
+
+@pytest.mark.parametrize("eos, expected_stop", [(10, "eos"), (31, "max_steps")])
+def test_native_hogwild_record_and_sft(tmp_path, monkeypatch, eos, expected_stop):
+    from minisgl_examples.training import sft_hf
+    from minisgl_examples.training.parallel_thinking import hogwild
+
+    from tests.core.test_async_llm import _make_llm
+    from tests.training.helpers import copy_operations
+    from tests.training.models import tiny_model
+
+    class Tokenizer:
+        eos_token_id = eos
+        vocab = {"<think>": 1, "</think>": 3, "\n\n": 6}
+
+        def get_vocab(self):
+            return self.vocab
+
+        def apply_chat_template(self, messages, **options):
+            assert options["enable_thinking"] and options["reasoning_effort"] == "xhigh"
+            return "prompt"
+
+        def encode(self, text, **kwargs):
+            return [6] if text == "\n\n" else [1, 2]
+
+        def decode(self, ids, **kwargs):
+            tokens = {4: ".", 6: "\n\n", 8: r"\boxed{42}"}
+            return "".join(tokens.get(i, "") for i in ids)
+
+    def engine(*args, **kwargs):
+        llm, session = _make_llm()
+        llm.tokenizer = Tokenizer()
+        copy_operations(session)
+
+        async def sample(logits, **kwargs):
+            return logits.argmax()
+
+        llm.sample = sample
+        return llm
+
+    monkeypatch.setattr(hogwild, "AsyncLLM", engine)
+    problems = tmp_path / "input.jsonl"
+    problems.write_text('{"problem":"a"}\n{"problem":"b"}\n')
+    args = [
+        "hogwild",
+        "--problems",
+        str(problems),
+        "--output",
+        str(tmp_path),
+        "--max-steps",
+        "4",
+        "--answer-steps",
+        "2",
+    ]
+    demo.main(args)
+    data = sft_hf._load_training_data(tmp_path / "traces")
+    assert [row["rollout"]["problem"] for row in data["examples"]] == ["a", "b"]
+    for row in data["examples"]:
+        trace = Trace.from_dict(row["trace"])
+        info = row["hogwild"]
+        assert info["reasoning_stop_reason"] == expected_stop
+        assert info["finisher"]["used"] == (eos == 31)
+        assert info["worker_token_ids"] == {"Alice": [4, 6, 8, 10], "Bob": [4, 6, 8, 10]}
+        assert [p["committed_token_count"] for p in info["publications"]] == [2, 2]
+        assert [p["round"] for p in info["publications"]] == [3, 3]
+        assert len(row["targets"]) == len(row["logprobs"]) == trace.num_tokens
+        assert [t for t in row["targets"] if t != -100] == (
+            [4, 4, 6, 6, 8, 8, 10, 10] + ([4, 6] if eos == 31 else [])
+        )
+        if eos == 10:
+            assert info["boxed_answer"] == "42"
+        assert any(len(batch.requests) == 2 for batch in trace.batches)
+    dataset = sft_hf.TraceDataset(data["examples"])
+    model = tiny_model()
+    loss = demo.student.compute_supervised_loss(model, *dataset.replay_examples[0])
+    loss.backward()
+    assert torch.isfinite(loss) and model.lm_head.weight.grad.norm() > 0
+    monkeypatch.setattr(hogwild, "AsyncLLM", lambda *a, **k: pytest.fail("recollected"))
+    demo.main(args)
+    with pytest.raises(ValueError, match="Different run configuration"):
+        demo.main([*args, "--seed", "10"])

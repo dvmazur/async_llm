@@ -148,12 +148,16 @@ def _assert_reload_exact(expected: dict[str, Any], actual: dict[str, Any]) -> No
 
 
 def _load_training_data(path: Path) -> dict[str, Any]:
-    """Read an SFT file or the completed per-example files of a correction run."""
+    """Read an SFT file or the completed per-example files of a correction or Hogwild run."""
     if not path.is_dir():
         return json.loads(path.read_text())
     files = sorted(path.glob("[0-9]*-k[0-9]*.json"))
+    hogwild_files = sorted(path.glob("hogwild-[0-9]*.json"))
+    if files and hogwild_files:
+        raise ValueError(f"Mixed correction and Hogwild trace files in {path}")
+    files = files or hogwild_files
     if not files:
-        raise ValueError(f"No correction traces in {path}")
+        raise ValueError(f"No correction traces or Hogwild traces in {path}")
     samples = []
     teacher = None
     for file in files:
@@ -332,7 +336,7 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         "--data",
         type=Path,
         default=Path("training_runs/qwen3_sft_hf/trajectories.json"),
-        help="Training JSON file or correction traces directory",
+        help="Training JSON file or directory of correction or Hogwild traces",
     )
     parser.add_argument(
         "--output", type=Path, default=Path("training_runs/qwen3_sft_hf/checkpoint")

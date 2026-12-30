@@ -12,6 +12,7 @@ import torch
 from minisgl.core import SamplingParams
 
 from minisgl_examples.training import student
+from minisgl_examples.training.parallel_thinking import hogwild
 from minisgl_examples.training.parallel_thinking.rollout import PROBLEM
 from minisgl_examples.training.parallel_thinking.rollout import run_agents as run_agents
 from minisgl_examples.training.parallel_thinking.rollout import solve as solve
@@ -126,6 +127,9 @@ def run_workflow(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    hogwild.add_arguments(
+        commands.add_parser("hogwild", help="Record native Hogwild traces for SFT")
+    )
     record = commands.add_parser("record", help="Collect and save a teacher trace")
     record.add_argument("model")
     record.add_argument("output", type=Path)
@@ -161,7 +165,10 @@ def main(argv: list[str] | None = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0].startswith("--") and arguments[0] != "--help":
         arguments.insert(0, "run")
-    options = vars(parser.parse_args(arguments))
+    args = parser.parse_args(arguments)
+    if args.command == "hogwild":
+        return hogwild.main(args)
+    options = vars(args)
     command = options.pop("command")
     if command in {"train", "verify"}:
         model, source, output = options.pop("model"), options.pop("trace"), options.pop("output")
