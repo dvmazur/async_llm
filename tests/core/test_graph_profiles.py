@@ -113,7 +113,8 @@ def test_failed_later_capture_destroys_graphs_before_buffers(monkeypatch):
         def __del__(self):
             destroyed.append('graph')
     def fail(self, *args):
-        self.graph_map = {1: Graph()}
+        self.decode_graphs[1] = Graph()
+        self.prefill_graphs[32] = Graph()
         raise RuntimeError('capture failed')
     monkeypatch.setattr(GraphRunner, '_capture_graphs', fail)
     backend = SimpleNamespace(destroy_capture_graph=lambda: destroyed.append('buffers'))
@@ -121,4 +122,4 @@ def test_failed_later_capture_destroys_graphs_before_buffers(monkeypatch):
         GraphRunner(stream=None, device=torch.device('cpu'), model=None, attn_backend=backend,
             cuda_graph_bs=[1], cuda_graph_max_bs=1, free_memory=0, max_seq_len=32,
             vocab_size=8, dummy_req=None, prefill_graph_rows=[32])
-    assert destroyed == ['graph', 'buffers']
+    assert destroyed == ['graph', 'graph', 'buffers']

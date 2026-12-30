@@ -14,7 +14,7 @@ from minisgl.distributed import info as dist
 from minisgl.kvcache.qsa_pool import QSAPool
 from minisgl.models import qwen4_attn, qwen4_ple
 from minisgl.models.qwen4_config import Qwen4Config
-from minisgl.models.qwen4_views import build_shared_views
+from minisgl.models.qwen4_views import QSAMetadata, build_shared_views
 from minisgl.shared_cache.shared_block import CacheBlock
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
@@ -78,7 +78,8 @@ def plan(ctx, chains, writers, slots, *, prefill=True, local=None):
         local = local[:, None].expand(-1, 3)
     pool = ctx.kv_cache
     pool.rope_positions[slots] = local.int()
-    return build_shared_views(ctx.batch, chains, writers, slots, local, ratio=2, history_len=6)
+    cache = build_shared_views(ctx.batch, chains, writers, slots, local, ratio=2, history_len=6)
+    return QSAMetadata.pack(cache, ctx.config), cache.ple_windows
 
 
 def attention(ctx):
@@ -167,10 +168,10 @@ def test_ple_history_skips_own_write_inside_chain(context):
     a.grow_pages(torch.tensor([8, 24, 4]), 5)
     b.grow_pages(torch.tensor([10, 16]), 3)
     qsa, ple = plan(context, [[a, b], [a, b]], [a, b], torch.tensor([5, 17]), prefill=False)
-    assert qsa.views[0].slots.tolist() == [8, 9, 24, 25, 4, 5, 10, 11, 16, 17]
+    assert qsa.slots[0].tolist() == [8, 9, 24, 25, 4, 5, 10, 11, 16, 17]
     # PLE keeps only six prior tokens, including the other worker's new token.
-    assert ple[0].history_slots.tolist() == [25, 4, 10, 11, 16, 17]
-    assert ple[1].history_slots.tolist() == [25, 4, 5, 10, 11, 16]
+    assert ple[0].tolist() == [25, 4, 10, 11, 16, 17, 5]
+    assert ple[1].tolist() == [25, 4, 5, 10, 11, 16, 17]
 
 
 @torch.inference_mode()
@@ -184,31 +185,32 @@ def test_decode_publishes_all_windows_before_selection(context):
     # slot 17 is visible from outside, but its write window also uses 16.
     out = torch.tensor([17, 5])
     qsa, ple = plan(context, [[block], [block]], [outside, block], out, prefill=False)
-    assert qsa.views[0].slots.tolist() == [8, 9, 24, 25, 4, 5, 17]
-    assert ple[0].history_slots.tolist() == [8, 9, 24, 25, 4, 5]
-    assert qsa.index_write_windows.tolist() == [[16, 17], [4, 5]]
+    assert qsa.slots[0].tolist() == [8, 9, 24, 25, 4, 5, 17]
+    assert ple[0].tolist() == [8, 9, 24, 25, 4, 5, 17]
+    assert qsa.writes.index_windows.tolist() == [[16, 17], [4, 5]]
     rows = torch.randn(2, 32)
     indexer = actual.indexer
     _, keys = indexer.project(rows)
     with patch.object(indexer, "group_keys", wraps=indexer.group_keys) as group_keys:
-        selected = indexer.forward(rows, qsa, pool)
+        query = indexer.forward(rows, qsa, pool)
         group_keys.assert_called_once()
     torch.testing.assert_close(pool.raw_index_keys[0, out], keys)
-    for window in qsa.index_write_windows:
+    for window in qsa.writes.index_windows:
         a, b = window
         raw = pool.raw_index_keys[0, window][None]
         expected = indexer.group_keys(raw, pool.rope_positions[a][None], pool.rotary)
         torch.testing.assert_close(pool.index_window_keys[0, b], expected[0])
-    first, second = selected
-    assert first[0, -1].item() == 6
-    assert second[0, -1].item() == len(qsa.views[1].slots)  # Padding sentinel.
+    positions = indexer.select_positions(query, qsa, pool)
+    assert positions[0, -1].item() == 6
+    assert positions[1, -1].item() == 6  # Padding sentinel for the shorter reader.
 
     # Replay from the same history so stale writes cannot hide an ordering bug.
     pool.raw_index_keys[0, out] = torch.nan
     pool.index_window_keys[0, out] = torch.nan
     qsa, _ = plan(context, [[block], [block]], [block, outside], out.flip(0), prefill=False)
-    reordered = list(indexer.forward(rows.flip(0), qsa, pool))
-    assert torch.equal(reordered[0], second) and torch.equal(reordered[1], first)
+    query = indexer.forward(rows.flip(0), qsa, pool)
+    reordered = indexer.select_positions(query, qsa, pool)
+    assert torch.equal(reordered, positions.flip(0))
 
 
 @torch.inference_mode()
@@ -269,10 +271,10 @@ def test_ple_preserves_eos_ngrams_and_dilated_conv_across_blocks(context, hf_cas
     def run(chain, writer, sl, pages):
         n = sl.stop - sl.start
         slots = torch.tensor([p+j for p in pages for j in range(2)][:n])
-        _, views = plan(context, [chain], [writer], slots)
+        _, windows = plan(context, [chain], [writer], slots)
         context.batch.input_ids = ids[sl].int()
         context.kv_cache.token_ids[slots] = context.batch.input_ids
-        out = layer.forward(x[sl], views)
+        out = layer.forward(x[sl], windows)
         writer.grow_pages(torch.tensor(pages), n)
         return out
 
@@ -301,7 +303,9 @@ def test_chunk_fallback_preserves_model_recurrence(monkeypatch):
         torch.testing.assert_close(tensor, sequential)
 
 
-def test_ngram_loader_preserves_fp8_bytes_and_numeric_shard_order(tmp_path):
+@pytest.mark.parametrize("pin_memory", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA pinned memory"))])
+def test_ngram_loader_preserves_fp8_bytes_and_numeric_shard_order(tmp_path, pin_memory):
     import json
     from safetensors.torch import save_file
     from minisgl.models.qwen4_weights import load_ram_tables
@@ -313,7 +317,9 @@ def test_ngram_loader_preserves_fp8_bytes_and_numeric_shard_order(tmp_path):
     save_file(shards, tmp_path / filename)
     index = {"weight_map": {key: filename for key in sorted(shards)}}
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
-    [(name, weight)] = load_ram_tables(tmp_path, SimpleNamespace(ple_layer_ids=[2], split_ngram_parts=12))
+    config = SimpleNamespace(ple_layer_ids=[2], split_ngram_parts=12)
+    [(name, weight)] = load_ram_tables(tmp_path, config, pin_memory=pin_memory)
+    assert weight.is_pinned() == pin_memory
     assert name == "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
     assert weight.device.type == "cpu"
     assert weight.dtype == torch.float8_e4m3fn
@@ -358,14 +364,14 @@ def test_shared_views_expand_each_block_once_per_forward(context):
     writers = [writer, outside]
     qsa, _ = plan(context, chains, writers, torch.tensor([13, 17]), prefill=False)
     assert [block.calls for block in (prefix, writer, outside)] == [1, 1, 1]
-    assert qsa.views[0].slots.tolist() == [8, 9, 12, 13, 8, 9]
-    assert [(s.start, s.stop) for s in qsa.views[0].segments] == [(0, 2), (2, 4), (4, 6)]
-    assert qsa.views[1].slots.tolist() == [8, 9, 12, 13, 17]
-    assert qsa.index_write_windows.tolist() == [[12, 13], [16, 17]]
+    assert qsa.slots[0].tolist() == [8, 9, 12, 13, 8, 9]
+    assert qsa.query_edges.tolist() == [[0, 2, 4, 6], [0, 2, 4, 5]]
+    assert qsa.slots[1].tolist() == [8, 9, 12, 13, 17, 0]
+    assert qsa.writes.index_windows.tolist() == [[12, 13], [16, 17]]
 
     writer.append_token(None)
     outside.append_token(None)
     qsa, _ = plan(context, chains, writers, torch.tensor([20, 22]), prefill=False)
     assert [block.calls for block in (prefix, writer, outside)] == [2, 2, 2]
-    assert qsa.views[1].slots.tolist() == [8, 9, 12, 13, 20, 22]
-    assert qsa.index_write_windows.tolist() == [[13, 20], [17, 22]]
+    assert qsa.slots[1].tolist() == [8, 9, 12, 13, 20, 22, 0]
+    assert qsa.writes.index_windows.tolist() == [[13, 20], [17, 22]]

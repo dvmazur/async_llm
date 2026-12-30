@@ -1,4 +1,4 @@
-"""Eager TP=1 inference for Qwen4 MoE and Flash-Next FP8 checkpoints."""
+"""TP=1 inference for Qwen4 MoE and Flash-Next FP8 checkpoints."""
 
 from functools import partial
 
@@ -13,11 +13,12 @@ from .qwen3_5 import Qwen3_5ForCausalLM, multimodal_embeddings
 from .qwen3_5_delta import Qwen3_5GatedDeltaNet
 from .qwen4_attn import Qwen4Attention, Qwen4RotaryEmbedding
 from .qwen4_config import Qwen4Config
+from .qwen4_graph import Qwen4GraphIO
 from .qwen4_moe import Qwen4SparseMoeBlock
 from .qwen4_ple import Qwen4PLELayer
 from .qwen4_qsa import SharedQSAPlanning
 from .qwen4_residual import Qwen4GatedResidual, Qwen4RMSNormGated
-from .qwen4_views import PLEView, QSAMetadata, build_serving_views, build_shared_views
+from .qwen4_views import QSAMetadata, prepare_cache
 from .qwen4_vision import Qwen4VisionModel
 
 
@@ -36,9 +37,9 @@ class Qwen4DecoderLayer(BaseOP):
         self.attn_hyper_connection = Qwen4GatedResidual(config)
         self.mlp_hyper_connection = Qwen4GatedResidual(config)
 
-    def forward(self, hidden_states: torch.Tensor, qsa: QSAMetadata, ple_views: list[PLEView]):
+    def forward(self, hidden_states: torch.Tensor, qsa: QSAMetadata):
         if self.ple is not None:
-            hidden_states = hidden_states + self.ple.forward(hidden_states, ple_views)
+            hidden_states = hidden_states + self.ple.forward(hidden_states, qsa.ple_windows)
 
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection.forward(hidden_states)
         if self._is_linear:
@@ -80,39 +81,24 @@ class Qwen4Model(BaseOP):
         self.layers = OPList(layers)
         self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False)
 
-    def _prepare_metadata(self, input_ids, mrope_positions) -> tuple[QSAMetadata, list[PLEView]]:
-        ctx = get_global_ctx()
-        batch, pool = ctx.batch, ctx.kv_cache
-        write_slots = batch.out_loc.long()
-        write_positions = (
-            batch.positions[:, None].expand(-1, 3) if mrope_positions is None else mrope_positions.T
-        )
-        # Publish every write before resolving views, including another worker's current token.
-        pool.token_ids.index_copy_(0, write_slots, input_ids.int())
-        pool.rope_positions.index_copy_(0, write_slots, write_positions.int())
-        ratio = self.config.indexer_compress_ratio
-        shared = ctx.gdn_ar
-        if shared is None:
-            return build_serving_views(
-                batch, ctx.page_table, write_slots, write_positions, ratio, self.ple_history_len
-            )
-        return build_shared_views(
-            batch, shared.cache_structure, shared.write_to, write_slots, write_positions, ratio, self.ple_history_len
-        )
-
     def forward(self, input_ids, *, pixel_values=None, image_grid_thw=None, mm_token_type_ids=None):
         hidden_states, mrope_positions = multimodal_embeddings(
             self, input_ids, pixel_values, image_grid_thw, mm_token_type_ids
         )
-        qsa, ple_views = self._prepare_metadata(input_ids, mrope_positions)
+        batch = get_global_ctx().batch
+        qsa = getattr(batch.attn_metadata, "qsa", None)
+        if qsa is None:
+            cache = prepare_cache(batch, mrope_positions, self.config, self.ple_history_len)
+            qsa = QSAMetadata.pack(cache, self.config)
         hidden_states = hidden_states.repeat(1, self.config.hc_count)
         for layer in self.layers.op_list:
-            hidden_states = layer.forward(hidden_states, qsa, ple_views)
+            hidden_states = layer.forward(hidden_states, qsa)
         return self.hyper_connection_mixer.forward(hidden_states)
 
 
 class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     model_cls = Qwen4Model
+    shared_graph_io = Qwen4GraphIO
 
     def kv_cache_layout(
         self, config: Qwen4Config, page_size: int, dtype: torch.dtype, tp_size: int

@@ -87,7 +87,7 @@ def _exercise_history(runtime, record_property, *, batched_prefill, align_prior=
     session = llm.async_engine.session
     prepared = session.sc_gdn
     graph_runner = session.graph_runner
-    initial_graphs = {} if graph_runner is None else dict(graph_runner.graph_map)
+    initial_graphs = {} if graph_runner is None else dict(graph_runner.decode_graphs)
     initial_replays = 0 if graph_runner is None else graph_runner.replay_count
     reference = ReferenceGDN(num_heads=prepared.num_heads, head_k_dim=prepared.head_k_dim,
                              head_v_dim=prepared.head_v_dim, conv_dim=prepared.conv_dim,
@@ -278,7 +278,7 @@ def _exercise_history(runtime, record_property, *, batched_prefill, align_prior=
         record_property('forward_wall_seconds', times)
         record_property('peak_allocated_bytes', torch.cuda.max_memory_allocated())
         if graph_runner is not None:
-            assert graph_runner.graph_map == initial_graphs
+            assert graph_runner.decode_graphs == initial_graphs
             assert graph_runner.replay_count - initial_replays == 6
             record_property('full_decode_replays', graph_runner.replay_count - initial_replays)
     finally:

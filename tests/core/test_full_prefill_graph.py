@@ -55,9 +55,11 @@ def test_full_replay_changes_images_lengths_and_block_topology(runtime, record_p
     _, llm, retained = runtime
     session = llm.async_engine.session
     runner = session.graph_runner
-    graphs = dict(runner.graph_map)
+    graphs = dict(runner.decode_graphs)
+    prefills = dict(runner.prefill_graphs)
     before_pre, before_dec = runner.prefill_replay_count, runner.replay_count
-    assert set(graphs) == {1, 2, 4, ('prefill', 64), ('prefill', 256), ('prefill', 512)}
+    assert set(graphs) == {1, 2, 4}
+    assert set(prefills) == {64, 256, 512}
     blocks = [session.create_block() for _ in range(5)]
     visual = llm.async_engine.session.engine.model.model.visual
     visual_forward = visual.forward
@@ -104,7 +106,8 @@ def test_full_replay_changes_images_lengths_and_block_topology(runtime, record_p
         assert len(image_calls) == 2
         assert runner.prefill_replay_count-before_pre == 7
         assert runner.replay_count-before_dec == 4
-        assert runner.graph_map == graphs
+        assert runner.decode_graphs == graphs
+        assert runner.prefill_graphs == prefills
         record_property('full_prefill_replays', runner.prefill_replay_count-before_pre)
         record_property('full_decode_replays', runner.replay_count-before_dec)
         for result, saved in retained:
