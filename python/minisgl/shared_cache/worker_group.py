@@ -92,6 +92,18 @@ class WorkerGroup:
     def max_cache_length(self) -> int:
         return max((ctx.num_cached_tokens for ctx in self.workers), default=0)
 
+    def max_decode_length(self) -> int:
+        """Longest visible history including this step's writes and any implicit self token."""
+        writers = set(self.write_to)
+        longest = 0
+        for ctx in self.workers:
+            # Repeated occurrences of a block each include its new token.
+            length = sum(b.num_tokens + (b in writers) for b in ctx.cache_view)
+            if ctx.output_block not in ctx.cache_view:
+                length += 1
+            longest = max(longest, length)
+        return longest
+
     def __repr__(self) -> str:
         num_blocks = len({id(b) for ctx in self.workers for b in ctx.cache_view})
         return f"WorkerGroup(workers={self.num_workers}, blocks={num_blocks})"

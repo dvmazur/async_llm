@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from minisgl.models import qwen4_ple
-from minisgl.models.qwen4_views import PLEView
+from minisgl.models.qwen4_views import _ple_windows
 
 
 @pytest.mark.parametrize("batches", [((4,), (8,), (9,)), ((4, 8), (9,))])
@@ -71,12 +71,26 @@ def test_ple_preserves_eos_ngrams_and_dilated_conv_across_blocks(monkeypatch, ba
         end = stops[-1]
         ctx.batch = SimpleNamespace(input_ids=ids[start:end].int(), out_loc=slots[start:end].int())
         pool.token_ids[slots[start:end]] = ctx.batch.input_ids
-        views = []
+        windows = []
         cursor = start
         for stop in stops:
-            views.append(PLEView(slice(cursor - start, stop - start), slots[:cursor]))
+            history = slots[max(0, cursor - layer.history_len):cursor]
+            windows.append(_ple_windows(history, slots[cursor:stop], layer.history_len))
             cursor = stop
-        outputs.append(layer.forward(x[start:end], views))
+        windows = torch.cat(windows)
+        outputs.append(layer.forward(x[start:end], windows))
         start = end
     torch.testing.assert_close(torch.cat(outputs), expected, rtol=2e-6, atol=2e-6)
     torch.testing.assert_close(pool.ple_conv[1][slots], states, rtol=2e-6, atol=2e-6)
+
+
+def test_ple_windows_keep_reader_boundaries_and_same_step_writes():
+    writes = torch.tensor([17, 8, 29, 1])
+    histories = ([6, 3], [3, 17], [], [5, 6, 7])
+    windows = torch.cat([
+        _ple_windows(writes.new_tensor(history), writes[i:i+1], 3) for i, history in enumerate(histories)
+    ])
+    assert windows.tolist() == [[-1, 6, 3, 17], [-1, 3, 17, 8], [-1, -1, -1, 29], [5, 6, 7, 1]]
+
+    windows = torch.cat((_ple_windows(torch.tensor([9]), writes[:3], 3), _ple_windows(writes[:0], writes[3:], 3)))
+    assert windows.tolist() == [[-1, -1, 9, 17], [-1, 9, 17, 8], [9, 17, 8, 29], [-1, -1, -1, 1]]

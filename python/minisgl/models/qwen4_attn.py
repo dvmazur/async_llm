@@ -9,7 +9,7 @@ from minisgl.utils import div_even
 
 from .qwen4_config import Qwen4Config
 from .qwen4_indexer import Qwen4QSAIndexer, rotate
-from .qwen4_qsa import attend_views
+from .qwen4_qsa import attend
 from .qwen4_residual import Qwen4RMSNorm
 from .qwen4_views import QSAMetadata
 
@@ -84,12 +84,16 @@ class Qwen4Attention(BaseOP):
         query, gate = q_gate.view(-1, self.num_qo_heads, 2 * self.head_dim).chunk(2, dim=-1)
         query = self.q_norm.forward(query)
         key = self.k_norm.forward(key.view(shape))
-        k_pool.index_copy_(0, qsa.write_slots, rotate(key, pool.rotary, qsa.write_positions))
-        v_pool.index_copy_(0, qsa.write_slots, value.view(shape))
+        k_pool.index_copy_(0, qsa.writes.slots, rotate(key, pool.rotary, qsa.writes.positions))
+        v_pool.index_copy_(0, qsa.writes.slots, value.view(shape))
 
-        selected = self.indexer.forward(hidden_states, qsa, pool)
-        attn_output = attend_views(
-            query, qsa.views, selected, pool.rotary, k_pool, v_pool, self.scaling
-        )
+        index_query = self.indexer.forward(hidden_states, qsa, pool)
+        outputs = []
+        for tile in qsa.tiles():
+            positions = self.indexer.select_positions(index_query[tile.rows], tile, pool)
+            outputs.append(
+                attend(query[tile.rows], tile, positions, pool.rotary, k_pool, v_pool, self.scaling)
+            )
+        attn_output = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         attn_output = attn_output.flatten(1) * gate.flatten(1).sigmoid()
         return self.o_proj.forward(attn_output)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, List
 
 import torch
 from minisgl.core import Batch, Req, get_global_ctx
@@ -107,6 +107,8 @@ class GraphRunner:
         self.replay_count = 0
         self.prefill_replay_count = 0
         self.prefill_graph_rows = sorted(set(prefill_graph_rows or [])) if self.max_graph_bs else []
+        self.decode_graphs = {}
+        self.prefill_graphs = {}
         try:
             self._capture_graphs(max_seq_len, vocab_size, model)
         except BaseException:
@@ -116,7 +118,6 @@ class GraphRunner:
             raise
 
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
-        self.graph_map: Dict[int | tuple[str, int], torch.cuda.CUDAGraph] = {}
         if self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
 
@@ -146,50 +147,54 @@ class GraphRunner:
             batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
             batch.padded_reqs = batch.reqs
             self.buffer.set_batch(batch)
-            graph = self._capture_one(batch, model, self.buffer.logits[:bs], pool)
-            if pool is None:
-                pool = graph.pool()  # reuse cuda graph handle to reduce memory
-            self.graph_map[bs] = graph
+            pool = self._capture_batch(batch, model, self.buffer.logits[:bs], pool)
 
         for rows in reversed(self.prefill_graph_rows):
             logger.info_rank0(f"Capturing shared prefill graph: token rows = {rows}")
             batch, logits = self.attn_backend.prefill_capture_batch(rows)
-            self.graph_map['prefill', rows] = self._capture_one(batch, model, logits, pool)
+            self._capture_batch(batch, model, logits, pool)
 
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
-    def _capture_one(self, batch, model, logits, pool):
-        graph = torch.cuda.CUDAGraph()
+    @torch.inference_mode()
+    def _capture_batch(self, batch, model, logits, pool):
+        graphs = self.prefill_graphs if batch.is_prefill else self.decode_graphs
         try:
-            self.attn_backend.prepare_for_capture(batch)
-            with get_global_ctx().forward_batch(batch):
-                logits.copy_(model.forward())
-                with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+            profiles = self.attn_backend.prepare_for_capture(batch)
+            if profiles is None:
+                profiles = {len(batch.input_ids): batch.attn_metadata}
+            for shape, metadata in profiles.items():
+                batch.attn_metadata = metadata
+                graph = torch.cuda.CUDAGraph()
+                with get_global_ctx().forward_batch(batch):
                     logits.copy_(model.forward())
+                    with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+                        logits.copy_(model.forward())
+                graphs[shape] = graph
+                if pool is None:
+                    pool = graph.pool()
         finally:
             if finish := getattr(self.attn_backend, "finish_capture", None):
                 finish(batch)
-        return graph
+        return pool
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         if batch.is_prefill and not batch.is_mixed and self.prefill_graph_rows:
             buffers = getattr(batch.attn_metadata, 'graph_buffers', None)
-            return buffers is not None and ('prefill', buffers.rows) in self.graph_map
+            return buffers is not None and buffers.rows in self.prefill_graph_rows
         return batch.is_decode and batch.size <= self.max_graph_bs
 
     def replay(self, batch: Batch) -> torch.Tensor:
         assert self.can_use_cuda_graph(batch)
         if batch.is_prefill:
-            rows = batch.attn_metadata.graph_buffers.rows
-            self.attn_backend.prepare_for_replay(batch)
-            self.graph_map['prefill', rows].replay()
+            shape = self.attn_backend.prepare_for_replay(batch)
+            self.prefill_graphs[shape].replay()
             self.prefill_replay_count += 1
             return self.attn_backend.prefill_inputs.logits[:batch.size]
         self.buffer.copy_from(batch)
-        g = self.graph_map[batch.padded_size]
-        self.attn_backend.prepare_for_replay(batch)
-        g.replay()
+        shape = self.attn_backend.prepare_for_replay(batch)
+        self.decode_graphs[batch.padded_size if shape is None else shape].replay()
         self.replay_count += 1
         return self.buffer.logits[: batch.size]
 
@@ -206,7 +211,8 @@ class GraphRunner:
 
     # NOTE: This must be called before freeing NCCL resources to prevent program hang
     def destroy_cuda_graphs(self) -> None:
-        self.graph_map.clear()
+        self.decode_graphs.clear()
+        self.prefill_graphs.clear()
         gc.collect()
         if destroy := getattr(self.attn_backend, "destroy_capture_graph", None):
             destroy()

@@ -13,7 +13,6 @@ from minisgl.utils import div_even
 from .qwen3_5_delta import _Conv1d
 from .qwen4_config import Qwen4Config
 from .qwen4_residual import Qwen4RMSNorm
-from .qwen4_views import PLEView
 
 
 # Adapted from FP8Embedding in Transformers 5.26.0. Transformers 5.14.1 lacks this class.
@@ -28,11 +27,16 @@ class _FP8Embedding(BaseOP):
         weight = state_dict[f"{prefix}.weight" if prefix else "weight"]
         self.weight = self.weight.new_empty(len(weight), self.weight.shape[1], device="meta")
         super().load_state_dict(state_dict, prefix=prefix, _internal=_internal)
-        self.weight_scale = self.weight_scale.to(self.weight.device)
 
     def forward(self, ngram_ids):
-        rows = F.embedding(ngram_ids.to(self.weight.device), self.weight)
-        return (rows.to(self.weight_scale.dtype) * self.weight_scale).to(ngram_ids.device)
+        if ngram_ids.is_cuda:
+            from minisgl.kernel.qwen4_ple import lookup
+
+            if not self.weight.is_pinned() or not self.weight.is_contiguous():
+                raise ValueError("PLE lookup requires a contiguous pinned CPU table")
+            return lookup(self.weight, ngram_ids, self.weight_scale)
+        rows = F.embedding(ngram_ids, self.weight)
+        return rows.to(self.weight_scale.dtype) * self.weight_scale
 
 
 # Adapted from Qwen4ExpTextNGramEmbedding in Transformers 5.26.0.
@@ -56,7 +60,7 @@ class Qwen4NGramEmbedding(BaseOP):
         if shift == 0:
             return token_ids
 
-        # Each PLEView provides one sequence, so there are no packed sequence boundaries.
+        # Only the final hash of each complete window will be used.
         positions = torch.arange(len(token_ids), device=token_ids.device, dtype=torch.long)
         eos_positions = torch.where(token_ids == self.eos_token_id, positions, -1)
         previous_eos_inclusive = torch.cummax(eos_positions, dim=0).values
@@ -91,13 +95,13 @@ class Qwen4NGramEmbedding(BaseOP):
             blocks.append(ngram_ids + head_offsets)
         return torch.cat(blocks, dim=-1)
 
-    def forward(self, input_ids, views, token_pool):
-        results = []
-        for view in views:
-            past = token_pool[view.history_slots[-self.context_len :]]
-            token_history = torch.cat((past, input_ids[view.rows])).long()
-            results.append(self._ngram_ids(token_history)[len(past) :])
-        return self.ngram_embedding.forward(torch.cat(results)).flatten(-2)
+    def forward(self, windows, token_pool):
+        # Each row ends with its current token. The last hash only depends
+        # on this window, even when the flattened rows contain EOS.
+        slots = windows[:, -self.ngram_size:]
+        tokens = token_pool[slots.clamp_min(0)].masked_fill(slots < 0, self.eos_token_id)
+        ids = self._ngram_ids(tokens.flatten().long())[self.context_len::self.ngram_size]
+        return self.ngram_embedding.forward(ids).flatten(-2)
 
 
 # Ported from Qwen4ExpTextPLELayer in Transformers 5.26.0.
@@ -117,28 +121,29 @@ class Qwen4PLELayer(BaseOP):
         self.conv1d = _Conv1d(hc_hidden_size, config.ple_conv_kernel_size)
         self.dilation = config.ngram_size
         self.short_conv_state_len = (config.ple_conv_kernel_size - 1) * self.dilation
-        # PLEView.history_slots serves both the n-gram lookup and the dilated convolution.
+        # The same history window serves both the n-gram lookup and the dilated convolution.
         self.history_len = max(self.ple_embedding.context_len, self.short_conv_state_len)
 
     # Adapted from causal_conv1d_fn in Transformers 5.26.0.
     # https://github.com/huggingface/transformers/blob/29794f6f32e02c53c7ef47e0435fe51e5dd569cb/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L232-L253
-    def _short_conv(self, hidden_states, views, conv_pool, out_loc):
-        # A view may read another worker's write from this same forward.
-        conv_pool[out_loc] = hidden_states
-        result = []
-        for view in views:
-            prior = conv_pool[view.history_slots[-self.short_conv_state_len :]]
-            states = torch.cat((prior, hidden_states[view.rows]))
-            out = F.conv1d(
-                states.T.unsqueeze(0), self.conv1d.weight, padding=self.short_conv_state_len,
-                groups=states.shape[-1], dilation=self.dilation,
-            )
-            result.append(F.silu(out[0, :, len(prior) : len(states)]).T)
-        return torch.cat(result)
+    def _short_conv(self, hidden_states, windows, conv_pool):
+        # Publish all writes before reading any sibling's current state.
+        conv_pool[windows[:, -1]] = hidden_states
+        taps = windows[:, -(self.short_conv_state_len + 1) :: self.dilation]
+        # Bound the temporary [tokens, taps, channels] gather on long prefills.
+        bytes_per_token = taps.size(1) * hidden_states.size(-1) * hidden_states.element_size()
+        tile_rows = max(1, (64 << 20) // bytes_per_token)
+        outputs = []
+        for slots in taps.split(tile_rows):
+            states = conv_pool[slots.clamp_min(0)]
+            states.masked_fill_(slots[:, :, None] < 0, 0)
+            out = F.conv1d(states.transpose(1, 2), self.conv1d.weight, groups=states.size(-1))
+            outputs.append(F.silu(out[:, :, 0]))
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
-    def forward(self, hidden_states: torch.Tensor, views: list[PLEView]) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, windows: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()
-        embeddings = self.ple_embedding.forward(ctx.batch.input_ids, views, ctx.kv_cache.token_ids)
+        embeddings = self.ple_embedding.forward(windows, ctx.kv_cache.token_ids)
         shape = (self.hc_count, self.hidden_size)
         key_normed = self.norm_key.forward(self.key_proj.forward(embeddings)).unflatten(-1, shape)
         value = self.value_proj.forward(embeddings)
@@ -147,6 +152,4 @@ class Qwen4PLELayer(BaseOP):
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
         gated_value_normed = self.norm_conv.forward(gated_value)
-        return gated_value + self._short_conv(
-            gated_value_normed, views, ctx.kv_cache.ple_conv[self.layer_idx], ctx.batch.out_loc
-        )
+        return gated_value + self._short_conv(gated_value_normed, windows, ctx.kv_cache.ple_conv[self.layer_idx])

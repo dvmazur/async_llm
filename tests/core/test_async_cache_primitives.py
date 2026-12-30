@@ -74,6 +74,14 @@ class TestWorkerGroup:
         assert group.write_to == [w1, w2]
         assert group.worker_cache_length(0) == 9
         assert group.max_cache_length() == 9
+        assert group.max_decode_length() == 11
+
+    def test_decode_length_counts_repeated_writes_and_implicit_self(self):
+        a, b = _filled_block(3), _filled_block(7)
+        group = WorkerGroup([AsyncContext([a, a], b), AsyncContext([a])])
+        assert group.max_decode_length() == 9  # Two copies of (3 + 1) and b's new token.
+        assert WorkerGroup([AsyncContext([], b)]).max_decode_length() == 1
+        assert WorkerGroup([]).max_decode_length() == 0
 
     def test_legacy_form_matches_workers_form(self):
         prompt = _filled_block(4)
