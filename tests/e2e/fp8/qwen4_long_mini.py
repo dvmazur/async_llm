@@ -48,6 +48,9 @@ async def run_mini(model_path, output):
 
                         def observer(name, fn):
                             def counted(*args, **kwargs):
+                                if name == "selection":
+                                    # A single batched call must cover every active reader.
+                                    assert args[1].size(0) == len(which)
                                 hits[name] += 1
                                 return fn(*args, **kwargs)
                             return counted
@@ -60,7 +63,7 @@ async def run_mini(model_path, output):
                                                          for i, view in zip(which, views, strict=True)))
                             for history, row in zip(values, rows, strict=True):
                                 history.append(row.logits.flatten().float().cpu())
-                        assert hits == {"fa3": 8 * layers, "selection": 8 * layers * len(which)}, hits
+                        assert hits == {"fa3": 8 * layers, "selection": 8 * layers}, hits
                     coverage[f"{layout}-{length}-{which}"] = hits
                     for i, history in zip(which, values, strict=True):
                         torch.save(torch.stack(history), output / f"mini-{layout}-{length}-{i}.pt")

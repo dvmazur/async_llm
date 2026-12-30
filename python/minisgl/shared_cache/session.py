@@ -322,7 +322,8 @@ class SharedCacheSession:
                 raise ValueError("shared_cuda_graph_max_depth must be positive")
             if any(not isinstance(rows, int) or rows < 1 for rows in prefill_rows):
                 raise ValueError('Shared prefill graph row capacities must be positive integers')
-            self.graph_io = SharedGraphIO(self, depth, prefill_rows)
+            io_cls = getattr(engine.model, "shared_graph_io", SharedGraphIO)
+            self.graph_io = io_cls(self, depth, prefill_rows)
             try:
                 self.graph_runner = GraphRunner(
                     stream=engine.stream, device=self.device, model=engine.model,
@@ -1041,7 +1042,8 @@ class SharedCacheSession:
                 raise ValueError("Decode batch exceeds shared CUDA graph capacity")
             if any(len(c) > self.graph_io.depth for c in group.cache_structure):
                 raise ValueError("Decode chain exceeds shared CUDA graph depth capacity")
-            if group.max_cache_length() + 1 > self.engine.max_seq_len:
+            max_length = group.max_decode_length()
+            if max_length > self.engine.max_seq_len:
                 raise ValueError("Decode context exceeds shared CUDA graph context capacity")
         input_ids = input_ids.to(dtype=torch.int32).reshape(num_workers).cpu()
 
@@ -1078,7 +1080,7 @@ class SharedCacheSession:
         graph_buffers = None
         if self.graph_runner is not None:
             self.graph_runner.pad_batch(batch)
-            graph_buffers = self.graph_io.attention[batch.padded_size]
+            graph_buffers = self.graph_io.select_decode(batch, max_length)
             self.graph_io.pad_inputs(batch)
         batch.attn_metadata = self.sc_attn.prepare(
             group, new_page_for_block, new_token_slots, graph_buffers)

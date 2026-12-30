@@ -7,7 +7,7 @@ import torch
 from safetensors import safe_open
 
 
-def load_ram_tables(directory, config, *, consumed_shards=None):
+def load_ram_tables(directory, config, *, consumed_shards=None, pin_memory=False):
     directory = Path(directory)
     mapping = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     tables = {}
@@ -26,7 +26,7 @@ def load_ram_tables(directory, config, *, consumed_shards=None):
             with safe_open(directory / file, framework="pt", device="cpu") as f:
                 shapes.append(f.get_slice(name).get_shape())
         table = torch.empty(sum(s[0] for s in shapes), shapes[0][1],
-                            device="cpu", dtype=torch.float8_e4m3fn)
+                            device="cpu", dtype=torch.float8_e4m3fn, pin_memory=pin_memory)
         offset = 0
         for _, file, name in parts:
             with safe_open(directory / file, framework="pt", device="cpu") as f:

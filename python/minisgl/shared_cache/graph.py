@@ -82,33 +82,44 @@ class SharedGraphIO:
 
     def init_capture_graph(self, max_seq_len, bs_list):
         s = self.session
-        self.dummy_slots = s.page_allocator.alloc_pages(max(bs_list))
+        self.max_graph_bs = max(bs_list)
+        self.init_attention_buffers(max_seq_len, bs_list)
+        if self.prefill_rows:
+            self.prefill_inputs = _PrefillInputs(s, max(self.prefill_rows), self.max_graph_bs)
+        if s.sc_gdn is not None:
+            for bs in bs_list:
+                self.gdn[bs] = GDNDecodeBuffers(
+                    s.sc_gdn, s._model_config.num_linear_layers, bs, self.depth, s.engine.dtype)
+            for rows in self.prefill_rows:
+                workers = min(rows, self.max_graph_bs)
+                self.prefill_gdn[rows] = GDNPrefillBuffers(
+                    s.sc_gdn, s._model_config.num_linear_layers, workers, self.depth, s.engine.dtype, rows)
+
+    def init_attention_buffers(self, max_seq_len, bs_list):
+        s = self.session
+        self.dummy_slots = s.page_allocator.alloc_pages(self.max_graph_bs)
         # A distinct reserved page per padded worker avoids concurrent KV writes
         # to one dummy slot and never overwrites a live block's pages.
         for bs in bs_list:
             max_pages = bs * ((max_seq_len + s.page_size - 1) // s.page_size + self.depth)
             self.attention[bs] = SharedDecodeAttentionBuffers(
                 s.sc_attn, bs, self.depth, max_pages, self.dummy_slots[:bs])
-            if s.sc_gdn is not None:
-                self.gdn[bs] = GDNDecodeBuffers(
-                    s.sc_gdn, s._model_config.num_linear_layers, bs, self.depth, s.engine.dtype)
         if self.prefill_rows:
-            self.prefill_inputs = _PrefillInputs(s, max(self.prefill_rows), max(bs_list))
             dummy_pages = self.dummy_slots.long() // s.page_size
             for layer in range(s.kv_cache.num_layers):
                 s.kv_cache.k_cache(layer).index_fill_(0, dummy_pages, 0)
                 s.kv_cache.v_cache(layer).index_fill_(0, dummy_pages, 0)
             for rows in self.prefill_rows:
-                workers = min(rows, max(bs_list))
+                workers = min(rows, self.max_graph_bs)
                 max_pages = workers * ((max_seq_len+s.page_size-1)//s.page_size + self.depth)
                 self.prefill_attention[rows] = SharedPrefillAttentionBuffers(
                     s.sc_attn, workers, self.depth, rows, max_pages, self.dummy_slots[:workers])
-                if s.sc_gdn is not None:
-                    self.prefill_gdn[rows] = GDNPrefillBuffers(
-                        s.sc_gdn, s._model_config.num_linear_layers, workers, self.depth, s.engine.dtype, rows)
         # Reserve for the entire catalogue before the first capture, including
         # decode-only configurations and every profile's padded segment slots.
         s.sc_attn.prepare_workspace((*self.attention.values(), *self.prefill_attention.values()))
+
+    def select_decode(self, batch, max_length):
+        return self.attention[batch.padded_size]
 
     def select_prefill(self, jobs):
         workers, rows = len(jobs), sum(job.input_ids.numel() for job in jobs)
@@ -128,22 +139,17 @@ class SharedGraphIO:
         raise ValueError('Shared prefill exceeds graph request/token-row/page capacity')
 
     def prefill_capture_batch(self, rows):
-        buffers = self.prefill_attention[rows]
-        batch = Batch(reqs=[self.session.engine.dummy_req] * buffers.workers, phase='prefill')
+        workers = min(rows, self.max_graph_bs)
+        batch = Batch(reqs=[self.session.engine.dummy_req] * workers, phase='prefill')
         batch.padded_reqs = batch.reqs
         self.prefill_inputs.bind(batch, rows)
         self.prefill_batches[rows] = batch
-        return batch, self.prefill_inputs.logits[:buffers.workers]
+        return batch, self.prefill_inputs.logits[:workers]
 
-    def prepare_for_capture(self, batch):
+    def prepare_attention_for_capture(self, batch, blocks, lengths=None):
         s, bs = self.session, batch.size
         if batch.is_prefill:
             rows = batch.input_ids.numel()
-            batch.input_ids.zero_()
-            batch.positions.zero_()
-            batch.out_loc.fill_(-1)
-            lengths = [rows // bs + (i < rows % bs) for i in range(bs)]
-            blocks = [CacheBlock(s.device, s.page_size) for _ in range(bs)]
             contexts = [CacheBlock(s.device, s.page_size) for _ in range(bs)]
             for block, slot in zip(contexts, self.dummy_slots[:bs].cpu().tolist()):
                 block.page_starts, block.num_tokens = [slot], 1
@@ -154,26 +160,37 @@ class SharedGraphIO:
                      for i, n in enumerate(lengths)]
             batch.attn_metadata = s.sc_attn.prepare_prefill_batch(specs, self.prefill_attention[rows])
             batch.attn_metadata.sub_loc.zero_()  # safe dummy RoPE even at the position limit
+            return
+        group = WorkerGroup(cache_structure=[[b] for b in blocks], write_to=blocks)
+        batch.attn_metadata = s.sc_attn.prepare(
+            group, {id(b): None for b in blocks}, self.dummy_slots[:bs], self.attention[bs])
+
+    def prepare_for_capture(self, batch):
+        s, bs = self.session, batch.size
+        batch.input_ids.zero_()
+        batch.positions.zero_()
+        blocks = [CacheBlock(s.device, s.page_size) for _ in range(bs)]
+        if batch.is_prefill:
+            rows = batch.input_ids.numel()
+            batch.out_loc.fill_(-1)
+            lengths = [rows // bs + (i < rows % bs) for i in range(bs)]
+            profiles = self.prepare_attention_for_capture(batch, blocks, lengths)
             if s.sc_gdn is not None:
                 s.sc_gdn.set_context([[b] for b in blocks], blocks, prefill_segments=lengths)
                 s.sc_gdn.prepare_prefill(s._model_config.num_linear_layers, s.engine.dtype, rows,
                                         buffers=self.prefill_gdn[rows])
                 get_global_ctx().gdn_ar = s.sc_gdn
-            return
-        batch.input_ids.zero_()
-        batch.positions.zero_()
+            return profiles
         batch.out_loc.copy_(self.dummy_slots[:bs])
-        blocks = [CacheBlock(s.device, s.page_size) for _ in range(bs)]
         for block, slot in zip(blocks, self.dummy_slots[:bs].cpu().tolist()):
             block.page_starts = [slot]
-        group = WorkerGroup(cache_structure=[[b] for b in blocks], write_to=blocks)
-        batch.attn_metadata = s.sc_attn.prepare(
-            group, {id(b): None for b in blocks}, self.dummy_slots[:bs], self.attention[bs])
+        profiles = self.prepare_attention_for_capture(batch, blocks)
         if s.sc_gdn is not None:
-            s.sc_gdn.set_context(group.cache_structure, group.write_to)
+            s.sc_gdn.set_context([[b] for b in blocks], blocks)
             s.sc_gdn.prepare_decode(s._model_config.num_linear_layers, s.engine.dtype,
                                     buffers=self.gdn[bs])
             get_global_ctx().gdn_ar = s.sc_gdn
+        return profiles
 
     def finish_capture(self, batch):
         if self.session.sc_gdn is not None:
@@ -196,7 +213,7 @@ class SharedGraphIO:
             rows = batch.attn_metadata.graph_buffers.rows
             assert batch.attn_metadata is self.prefill_attention[rows].meta
             self.prefill_inputs.copy_from(self.session, batch, rows)
-            return
+            return rows
         assert batch.attn_metadata is self.attention[batch.padded_size].meta
 
     def pad_inputs(self, batch):

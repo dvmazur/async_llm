@@ -8,7 +8,7 @@ import torch
 from minisgl.kvcache.qsa_pool import QSAPool
 from minisgl.models import qwen4_attn
 from minisgl.models.qwen4_attn import Qwen4Attention, Qwen4RotaryEmbedding
-from minisgl.models.qwen4_views import build_serving_views
+from minisgl.models.qwen4_views import QSAMetadata, build_serving_views
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5TextConfig,
@@ -76,8 +76,8 @@ def test_qwen4_gated_attention_below_index_budget(monkeypatch):
     positions = torch.tensor([[0, 0, 0], [1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2], [3, 3, 3]])
     pool.rope_positions[slots] = positions.int()
     ctx.batch.reqs = [SimpleNamespace(table_idx=0, device_len=len(x), extend_len=len(x), cached_len=0)]
-    qsa, _ = build_serving_views(ctx.batch, slots[None], slots, positions, ratio=4, history_len=0)
-    actual = attention.forward(x, qsa)
+    cache = build_serving_views(ctx.batch, slots[None], slots, positions, ratio=4, history_len=0)
+    actual = attention.forward(x, QSAMetadata.pack(cache, config))
 
     phases = Qwen3_5TextRotaryEmbedding(hf)(x, positions.T[:, None])
     mask = torch.full((1, 1, len(x), len(x)), -torch.inf).triu(1)

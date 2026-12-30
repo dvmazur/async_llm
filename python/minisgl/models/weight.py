@@ -155,7 +155,9 @@ def load_weight(model_path: str, device: torch.device, *,
     if isinstance(config, Qwen4Config):
         from .qwen4_weights import load_ram_tables
 
-        yield from load_ram_tables(model_folder, config, consumed_shards=host_shards)
+        yield from load_ram_tables(
+            model_folder, config, consumed_shards=host_shards, pin_memory=device.type == "cuda"
+        )
         files.sort()  # Pack adjacent expert shards before advancing to later layers.
     for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
