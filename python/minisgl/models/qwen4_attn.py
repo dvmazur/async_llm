@@ -1,8 +1,11 @@
 """Qwen4 gated attention with paged QSA and interleaved text/image RoPE."""
 
 import torch
+
 from minisgl.core import get_global_ctx
+from minisgl.distributed import get_tp_info
 from minisgl.layers import BaseOP, LinearOProj, LinearQKVMerged
+from minisgl.utils import div_even
 
 from .qwen4_config import Qwen4Config
 from .qwen4_indexer import Qwen4QSAIndexer, rotate
@@ -44,8 +47,9 @@ class Qwen4RotaryEmbedding:
 class Qwen4Attention(BaseOP):
     def __init__(self, config: Qwen4Config, kv_idx: int):
         self.kv_idx = kv_idx
-        self.num_qo_heads = config.num_qo_heads
-        self.num_kv_heads = config.num_kv_heads
+        tp_size = get_tp_info().size
+        self.num_qo_heads = div_even(config.num_qo_heads, tp_size)
+        self.num_kv_heads = div_even(config.num_kv_heads, tp_size, allow_replicate=True)
         self.head_dim = config.head_dim
         self.rotary_dim = int(self.head_dim * config.partial_rotary_factor)
         self._rope_base = config.rotary_config.base
@@ -57,9 +61,15 @@ class Qwen4Attention(BaseOP):
         kv_dim = self.num_kv_heads * self.head_dim
         self.qkv_sizes = (2 * qo_dim, kv_dim, kv_dim)
         self.qkv_proj = LinearQKVMerged(
-            config.hidden_size, self.head_dim, 2 * self.num_qo_heads, self.num_kv_heads, has_bias=False
+            config.hidden_size,
+            self.head_dim,
+            2 * config.num_qo_heads,
+            config.num_kv_heads,
+            has_bias=False,
         )
-        self.o_proj = LinearOProj(qo_dim, config.hidden_size, has_bias=False)
+        self.o_proj = LinearOProj(
+            config.num_qo_heads * self.head_dim, config.hidden_size, has_bias=False
+        )
         self.q_norm = Qwen4RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = Qwen4RMSNorm(self.head_dim, config.rms_norm_eps)
         self.indexer = Qwen4QSAIndexer(config, kv_idx)
@@ -78,6 +88,8 @@ class Qwen4Attention(BaseOP):
         v_pool.index_copy_(0, qsa.write_slots, value.view(shape))
 
         selected = self.indexer.forward(hidden_states, qsa, pool)
-        attn_output = attend_views(query, qsa.views, selected, pool.rotary, k_pool, v_pool, self.scaling)
+        attn_output = attend_views(
+            query, qsa.views, selected, pool.rotary, k_pool, v_pool, self.scaling
+        )
         attn_output = attn_output.flatten(1) * gate.flatten(1).sigmoid()
         return self.o_proj.forward(attn_output)

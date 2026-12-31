@@ -1,19 +1,19 @@
 """Global QSA ranking, boundary group construction and GPU slot compaction."""
+
 from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
-
 from minisgl.kvcache.qsa_pool import QSAPool
 from minisgl.models.qwen4_indexer import Qwen4QSAIndexer
 from minisgl.models.qwen4_qsa import prepare_fa3_inputs, segmented_attention
 from minisgl.models.qwen4_views import QSASegment, QSAView, build_serving_views
 
 
-def test_fa3_merge_uses_softmax_mass_and_ignores_empty_segments():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("requires the Hopper FA3 backend")
+def test_cuda_attention_merge_uses_softmax_mass_and_ignores_empty_segments():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires BF16 CUDA attention")
     # Near-equal segment scores can hide an incorrect LSE log base.
     # Constant values per segment give an exact, independent softmax reference.
     q = torch.zeros(3, 4, 128, dtype=torch.bfloat16, device="cuda")
@@ -42,8 +42,13 @@ class IdentityRotary:
 
 def identity_indexer(dim=4):
     config = SimpleNamespace(
-        hidden_size=dim, indexer_head_dim=dim, indexer_kv_heads=1, indexer_n_heads=1,
-        indexer_compress_ratio=4, indexer_budget=2048, rms_norm_eps=1e-6,
+        hidden_size=dim,
+        indexer_head_dim=dim,
+        indexer_kv_heads=1,
+        indexer_n_heads=1,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        rms_norm_eps=1e-6,
     )
     indexer = Qwen4QSAIndexer(config, 0)
     indexer.k_layernorm = torch.nn.Identity()
@@ -68,7 +73,7 @@ def store_block(pool, slots, raw):
     ratio = pool.indexers[0].compress_ratio
     positions = torch.arange(start, len(slots), device=slots.device, dtype=torch.int32)
     pool.rope_positions[slots[start:]] = positions[:, None]
-    tail = slots[max(0, start - ratio + 1):]
+    tail = slots[max(0, start - ratio + 1) :]
     windows = tail.unfold(0, ratio, 1) if len(tail) >= ratio else slots.new_empty((0, ratio))
     pool.store_index_keys(0, slots[start:], windows, raw)
 
@@ -98,7 +103,7 @@ def selected_logical(indexer, iq, view, pool):
     for j, seg in enumerate(view.segments):
         hit = pos[(pos >= seg.start) & (pos < seg.stop)]
         assert counts[j].item() == len(hit)
-        assert torch.equal(table[j, :len(hit)].long(), view.slots[hit])
+        assert torch.equal(table[j, : len(hit)].long(), view.slots[hit])
     return pos[0, pos[0] < len(view.slots)]
 
 
@@ -113,15 +118,17 @@ def test_fa3_inputs_exclude_padding_and_preserve_empty_segments(lengths):
             idx = row * len(lengths) + i
             hits = selected[(selected >= segment.start) & (selected < segment.stop)]
             assert counts[idx] == len(hits)
-            assert table[idx, :len(hits)].tolist() == slots[hits].tolist()
+            assert table[idx, : len(hits)].tolist() == slots[hits].tolist()
 
 
 def test_mixed_serving_views_use_request_rows_and_cached_slots():
     table = torch.tensor([[10, 3, 7, 8, 12], [0, 9, 1, 4, 5]])
-    batch = SimpleNamespace(reqs=[
-        SimpleNamespace(table_idx=1, cached_len=2, device_len=5, extend_len=3),
-        SimpleNamespace(table_idx=0, cached_len=4, device_len=5, extend_len=1),
-    ])
+    batch = SimpleNamespace(
+        reqs=[
+            SimpleNamespace(table_idx=1, cached_len=2, device_len=5, extend_len=3),
+            SimpleNamespace(table_idx=0, cached_len=4, device_len=5, extend_len=1),
+        ]
+    )
     positions = torch.tensor([2, 3, 4, 4])[:, None].expand(-1, 3)
     writes = torch.tensor([1, 4, 5, 12])
     qsa, ple = build_serving_views(batch, table, writes, positions, ratio=4, history_len=3)
@@ -143,10 +150,17 @@ def test_short_writes_publish_raw_keys_before_the_first_complete_window():
     raw = torch.arange(20, dtype=torch.float32).reshape(5, 4)
     pool = make_pool(torch.empty(7, 4), identity_indexer(), IdentityRotary())
     for start, stop in ((0, 2), (2, 3), (3, 4), (4, 5)):
-        req = SimpleNamespace(table_idx=0, cached_len=start, device_len=stop, extend_len=stop - start)
+        req = SimpleNamespace(
+            table_idx=0, cached_len=start, device_len=stop, extend_len=stop - start
+        )
         positions = torch.arange(start, stop)[:, None].expand(-1, 3)
         qsa, _ = build_serving_views(
-            SimpleNamespace(reqs=[req]), slots[None], slots[start:stop], positions, ratio=4, history_len=0
+            SimpleNamespace(reqs=[req]),
+            slots[None],
+            slots[start:stop],
+            positions,
+            ratio=4,
+            history_len=0,
         )
         windows = qsa.index_write_windows
         assert windows.shape == (int(stop >= 4), 4)
@@ -182,7 +196,7 @@ def test_controlled_global_winners(length):
     generator = torch.Generator().manual_seed(33)
     r, k = 4, 512
     perm = torch.randperm(length // r, generator=generator)
-    winners = perm[:min(k, len(perm))]
+    winners = perm[: min(k, len(perm))]
     score = torch.ones(length // r + 1)
     score[winners] = 10
     raw = score.repeat_interleave(r)[:length, None].expand(-1, 4).contiguous()
@@ -192,13 +206,21 @@ def test_controlled_global_winners(length):
     physical = torch.randperm(length, generator=generator)
     # One winning group spans four blocks, including two single-token blocks.
     first = int(winners.min()) * r + 1
-    pool, blocks = build_blocks(raw, [first, 1, 1, length-first-2], physical, indexer, rotary)
+    pool, blocks = build_blocks(raw, [first, 1, 1, length - first - 2], physical, indexer, rotary)
     view = last_query(blocks)
     scores = indexer.score_groups(q, view, pool)
-    torch.testing.assert_close(scores[0], score[:length//r] * 8)
+    torch.testing.assert_close(scores[0], score[: length // r] * 8)
     actual = selected_logical(indexer, q, view, pool)
-    expected = torch.cat(((winners[:, None]*r + torch.arange(r)).flatten(),
-                          torch.arange(length//r*r, length))).sort().values
+    expected = (
+        torch.cat(
+            (
+                (winners[:, None] * r + torch.arange(r)).flatten(),
+                torch.arange(length // r * r, length),
+            )
+        )
+        .sort()
+        .values
+    )
     assert torch.equal(actual, expected)
 
 
@@ -226,14 +248,14 @@ def test_topk_boundary_ties():
     indexer = identity_indexer()
     rotary = IdentityRotary()
     raw = torch.ones(length, 4)
-    raw[:400*4] = 2
-    raw[600*4:] = .5
-    pool, spans = build_blocks(raw, [37, length-37], torch.arange(length), indexer, rotary)
-    actual = selected_logical(indexer, torch.ones(1,4,4), last_query(spans), pool)
+    raw[: 400 * 4] = 2
+    raw[600 * 4 :] = 0.5
+    pool, spans = build_blocks(raw, [37, length - 37], torch.arange(length), indexer, rotary)
+    actual = selected_logical(indexer, torch.ones(1, 4, 4), last_query(spans), pool)
     groups = actual[:-3].view(512, 4)[:, 0] // 4
     assert torch.equal(groups[:400], torch.arange(400))
     assert groups.max() < 600 and groups.unique().numel() == 512
-    assert torch.equal(actual[-3:], torch.arange(length-3, length))
+    assert torch.equal(actual[-3:], torch.arange(length - 3, length))
 
 
 @pytest.mark.parametrize("image_prefix", [False, True])
@@ -241,7 +263,7 @@ def test_merge_and_append_rebuild_crossing_index_windows(image_prefix):
     ratio, dim = 4, 8
     idx = identity_indexer(dim)
     rotary = IdentityRotary()
-    raw = torch.arange(13*dim, dtype=torch.float32).reshape(13, dim)
+    raw = torch.arange(13 * dim, dtype=torch.float32).reshape(13, dim)
     physical = torch.randperm(13, generator=torch.Generator().manual_seed(3))
     source, _ = build_blocks(raw, [5, 8], physical, idx, rotary)
     # Simulate the copy into a fresh block's pages before merging its index state.
@@ -249,8 +271,11 @@ def test_merge_and_append_rebuild_crossing_index_windows(image_prefix):
     pool.raw_index_keys[0, :13] = source.raw_index_keys[0, physical]
     pool.index_window_keys[0, :13] = source.index_window_keys[0, physical]
     target_pool = pool.index_window_keys
-    left_coords = (torch.tensor([[0,0,0], [1,1,1], [1,1,2], [1,2,1], [1,2,2]]) if image_prefix
-                   else torch.arange(5)[:, None].expand(-1, 3))
+    left_coords = (
+        torch.tensor([[0, 0, 0], [1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2]])
+        if image_prefix
+        else torch.arange(5)[:, None].expand(-1, 3)
+    )
     left_span = int(left_coords.max()) + 1
     right_coords = torch.arange(8)[:, None].expand(-1, 3)
     coords = torch.cat((left_coords, right_coords))
@@ -261,11 +286,13 @@ def test_merge_and_append_rebuild_crossing_index_windows(image_prefix):
     pool.on_blocks_merged(dest, left, right)
     assert torch.equal(pool.rope_positions[:13], torch.cat((left_coords, right_coords + left_span)))
     expected = raw.unfold(0, ratio, 1).mean(-1)
-    torch.testing.assert_close(target_pool[0, ratio-1:13], expected)
+    torch.testing.assert_close(target_pool[0, ratio - 1 : 13], expected)
     extra = -torch.ones(2, dim)
     pool.rope_positions[13:] = torch.arange(left_span + 8, left_span + 10)[:, None]
     pool.store_index_keys(0, torch.arange(13, 15), torch.arange(10, 15).unfold(0, ratio, 1), extra)
-    torch.testing.assert_close(target_pool[0, ratio-1:15], torch.cat((raw, extra)).unfold(0,ratio,1).mean(-1))
+    torch.testing.assert_close(
+        target_pool[0, ratio - 1 : 15], torch.cat((raw, extra)).unfold(0, ratio, 1).mean(-1)
+    )
 
 
 def test_qsa_self_append_and_release_preserve_independent_slots():
@@ -295,12 +322,16 @@ def test_qsa_self_append_and_release_preserve_independent_slots():
     session.append_block(block, block)
     for joined in (other, block):
         slots = joined.token_slots_tensor().long()
-        torch.testing.assert_close(pool.rope_positions[slots], torch.cat([positions, positions+3]).int())
+        torch.testing.assert_close(
+            pool.rope_positions[slots], torch.cat([positions, positions + 3]).int()
+        )
         expected = raw.repeat(2, 1).unfold(0, 4, 1).mean(-1)
         torch.testing.assert_close(pool.index_window_keys[0, slots[3:]], expected)
     session.free_block(block)
     pool.raw_index_keys[0, slots] = 0
-    torch.testing.assert_close(pool.raw_index_keys[0, other.token_slots_tensor().long()], raw.repeat(2, 1))
+    torch.testing.assert_close(
+        pool.raw_index_keys[0, other.token_slots_tensor().long()], raw.repeat(2, 1)
+    )
     session.free_block(other)
     assert session.page_allocator.num_free_pages == 8
 
@@ -308,12 +339,18 @@ def test_qsa_self_append_and_release_preserve_independent_slots():
 @pytest.mark.parametrize("requested_size", [0, 4])
 def test_qsa_graph_limit_is_owned_by_launch_config(requested_size, monkeypatch):
     import minisgl.distributed.info as dist
+
     monkeypatch.setattr(dist, "_TP_INFO", dist.DistributedInfo(0, 1))
     from minisgl.engine.engine import _adjust_config
+
     from tests.core.test_qwen4_model import tiny_config
 
     # A family-specific graph override would silently ignore the launch setting.
-    config = SimpleNamespace(model_config=tiny_config(),
-                             attention_backend="fi", moe_backend="fused", cuda_graph_max_bs=requested_size)
+    config = SimpleNamespace(
+        model_config=tiny_config(),
+        attention_backend="fi",
+        moe_backend="fused",
+        cuda_graph_max_bs=requested_size,
+    )
     _adjust_config(config)
     assert config.cuda_graph_max_bs == requested_size
