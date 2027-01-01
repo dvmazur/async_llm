@@ -73,6 +73,7 @@ def _forward(
             trace.gdn_read_backend,
             trace.gdn_tape_dtype,
             trace.gdn_precision,
+            trace.gdn_heads_per_pass,
         )
         if key not in trace._gdn:
             trace._gdn[key] = GDNReplay.from_trace(
@@ -86,6 +87,7 @@ def _forward(
                 read_backend=key[5],
                 tape_dtype=None if key[6] == "auto" else getattr(torch, key[6]),
                 precision=key[7],
+                heads_per_pass=key[8],
             )
         kwargs["gdn_replay"] = trace._gdn[key]
     for layer in backbone.layers:

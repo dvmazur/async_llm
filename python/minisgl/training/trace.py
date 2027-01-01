@@ -18,6 +18,7 @@ class _ReplayOptions(TypedDict, total=False):
     gdn_read_backend: Literal["torch", "triton"]
     gdn_tape_dtype: Literal["auto", "float32", "float16", "bfloat16"]
     gdn_precision: Literal["auto", "default", "tf32", "bf16", "fp16", "mixed"]
+    gdn_heads_per_pass: int
     attention_checkpointing: bool
     attention_backend: Literal["auto", "torch", "torch_optimized", "fa4"]
     cache_plans: bool
@@ -31,6 +32,7 @@ def _validate_replay_options(
     attention_backend: str = "auto",
     gdn_tape_dtype: str = "auto",
     gdn_precision: str = "auto",
+    gdn_heads_per_pass: int = 0,
 ) -> None:
     if query_chunk_size <= 0:
         raise ValueError("query_chunk_size must be positive")
@@ -52,6 +54,10 @@ def _validate_replay_options(
         raise ValueError(
             "gdn_precision other than auto or default requires gdn_read_backend triton"
         )
+    if gdn_heads_per_pass < 0:
+        raise ValueError("gdn_heads_per_pass must be nonnegative")
+    if gdn_heads_per_pass and gdn_read_backend != "triton":
+        raise ValueError("gdn_heads_per_pass requires gdn_read_backend triton")
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,7 @@ class Trace:
     gdn_read_backend = "torch"
     gdn_tape_dtype = "auto"
     gdn_precision = "auto"
+    gdn_heads_per_pass = 0
     attention_checkpointing = True
     attention_backend = "auto"
     cache_plans = True
@@ -144,6 +151,7 @@ class Trace:
         "gdn_read_backend",
         "gdn_tape_dtype",
         "gdn_precision",
+        "gdn_heads_per_pass",
         "attention_checkpointing",
         "attention_backend",
         "cache_plans",
@@ -212,6 +220,7 @@ class Trace:
             self.attention_backend,
             self.gdn_tape_dtype,
             self.gdn_precision,
+            self.gdn_heads_per_pass,
         )
         history = (tuple(self.batches), tuple(self.updates))
         if history == self._prepared_history:

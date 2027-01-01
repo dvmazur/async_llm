@@ -296,6 +296,7 @@ def train(args: argparse.Namespace) -> None:
     gdn_read_backend = getattr(args, "gdn_read_backend", Trace.gdn_read_backend)
     gdn_tape_dtype = getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype)
     gdn_precision = getattr(args, "gdn_precision", Trace.gdn_precision)
+    gdn_heads_per_pass = getattr(args, "gdn_heads_per_pass", Trace.gdn_heads_per_pass)
     _validate_replay_options(
         query_chunk_size,
         gdn_segment_size,
@@ -304,6 +305,7 @@ def train(args: argparse.Namespace) -> None:
         replay_attention_backend,
         gdn_tape_dtype,
         gdn_precision,
+        gdn_heads_per_pass,
     )
     _report_gdn_core(gdn_read_backend, gdn_tape_dtype, gdn_precision, torch.float32)
     data = json.loads(args.data.read_text())
@@ -325,6 +327,7 @@ def train(args: argparse.Namespace) -> None:
             gdn_read_backend=gdn_read_backend,
             gdn_tape_dtype=gdn_tape_dtype,
             gdn_precision=gdn_precision,
+            gdn_heads_per_pass=gdn_heads_per_pass,
         )
         examples.append((plan, targets))
     multimodal = any(
@@ -412,6 +415,7 @@ def train(args: argparse.Namespace) -> None:
         "gdn_read_backend": gdn_read_backend,
         "gdn_tape_dtype": gdn_tape_dtype,
         "gdn_precision": gdn_precision,
+        "gdn_heads_per_pass": gdn_heads_per_pass,
         "max_logprob_error": max_error,
         "initial": initial,
         "final": final,
@@ -522,6 +526,13 @@ def main() -> None:
         "single-pass tf32, bf16 or fp16, or mixed (default forward, tf32 backward); all but auto "
         "and default need the Triton backend",
     )
+    training.add_argument(
+        "--gdn-heads-per-pass",
+        type=int,
+        default=Trace.gdn_heads_per_pass,
+        help="GDN heads the core replays at a time, recomputing each group in backward: less peak "
+        "memory on long traces, more time; 0 replays all heads at once; needs the Triton backend",
+    )
     args = parser.parse_args()
     if torch.cuda.device_count() != 1:
         parser.error("Select exactly one GPU with CUDA_VISIBLE_DEVICES")
@@ -555,6 +566,11 @@ def main() -> None:
             parser.error(
                 "--gdn-precision other than auto or default needs --gdn-read-backend triton"
             )
+    if args.command == "train" and args.gdn_heads_per_pass < 0:
+        parser.error("--gdn-heads-per-pass must be nonnegative")
+    if args.command == "train" and args.gdn_heads_per_pass:
+        if args.gdn_read_backend != "triton":
+            parser.error("--gdn-heads-per-pass needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     if args.command == "mine":
         asyncio.run(mine(args))

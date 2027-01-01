@@ -44,6 +44,7 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         "gdn_read_backend": args.gdn_read_backend,
         "gdn_tape_dtype": getattr(args, "gdn_tape_dtype", Trace.gdn_tape_dtype),
         "gdn_precision": getattr(args, "gdn_precision", Trace.gdn_precision),
+        "gdn_heads_per_pass": getattr(args, "gdn_heads_per_pass", Trace.gdn_heads_per_pass),
     }
     _validate_replay_options(
         options["query_chunk_size"],
@@ -53,6 +54,7 @@ def _trace_options(args: argparse.Namespace) -> dict[str, Any]:
         options["attention_backend"],
         options["gdn_tape_dtype"],
         options["gdn_precision"],
+        options["gdn_heads_per_pass"],
     )
     return options
 
@@ -378,6 +380,13 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         "single-pass tf32, bf16 or fp16, or mixed (default forward, tf32 backward); all but auto "
         "and default need the Triton backend",
     )
+    parser.add_argument(
+        "--gdn-heads-per-pass",
+        type=int,
+        default=Trace.gdn_heads_per_pass,
+        help="GDN heads the core replays at a time, recomputing each group in backward: less peak "
+        "memory on long traces, more time; 0 replays all heads at once; needs the Triton backend",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -426,6 +435,10 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--gdn-tape-dtype float16 or bfloat16 needs --gdn-read-backend triton")
     if args.gdn_precision not in {"auto", "default"} and args.gdn_read_backend != "triton":
         parser.error("--gdn-precision other than auto or default needs --gdn-read-backend triton")
+    if args.gdn_heads_per_pass < 0:
+        parser.error("--gdn-heads-per-pass must be nonnegative")
+    if args.gdn_heads_per_pass and args.gdn_read_backend != "triton":
+        parser.error("--gdn-heads-per-pass needs --gdn-read-backend triton")
     torch.manual_seed(args.seed)
     train(args)
 
